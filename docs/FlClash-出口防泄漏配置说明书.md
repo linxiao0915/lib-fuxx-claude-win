@@ -18,7 +18,8 @@
 6. [整体验证](#二整体验证)
 7. [回滚](#三回滚)
 8. [完整配置文件](#四完整配置文件)
-9. [注意事项](#五注意事项)
+9. [自动化：DNS 切换包装脚本](#五自动化dns-切换包装脚本)
+10. [注意事项](#六注意事项)
 
 ---
 
@@ -171,9 +172,10 @@ Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {$_.ServerAddresse
 
 ### 执行步骤
 
-1. 记录原值（本次为 `192.168.0.1`，已存于 `%USERPROFILE%\ccguard-dns-backup.txt`）
+1. 先确认网卡是 DHCP 还是静态。用 `Get-DnsClientServerAddress` 只能看到当前地址，看不出来源；要判断来源查注册表 `EnableDHCP`（`1` 为自动获取）
 2. 执行上面两条命令
 3. 立刻验证解析与外网连通，确认没断网
+4. 若网卡原本是静态 DNS，恢复时不能用 `-ResetServerAddresses`，要写回原地址
 
 ### 验证方法
 
@@ -190,8 +192,8 @@ Resolve-DnsName example.com -Type A
 ### 注意事项
 
 - **FlClash 不运行就没有 DNS，上不了网**。退出前先按「回滚」章节恢复
-- 换 WiFi 后 DHCP 会重新下发 DNS，需重设
-- 原值备份：`%USERPROFILE%\ccguard-dns-backup.txt`，内容 `192.168.0.1`
+- 换 WiFi 后 DHCP 会重新下发 DNS，需重设；因此恢复命令必须用 `-ResetServerAddresses`，不能写死具体网关
+- 手工记录原值的做法不可复用，建议改用 `flclash-start.bat` 包装脚本自动切换与恢复（见第五章）
 
 ---
 
@@ -281,8 +283,9 @@ ccguard-check
 ## 三、回滚
 
 ```powershell
-# 恢复网卡 DNS
-Set-DnsClientServerAddress -InterfaceAlias 'WLAN' -ServerAddresses 192.168.0.1
+# 恢复网卡 DNS：交回 DHCP 自动获取（不要写死旧网关地址）
+Set-DnsClientServerAddress -InterfaceAlias 'WLAN' -ResetServerAddresses
+ipconfig /flushdns
 
 # 恢复 IPv6
 Enable-NetAdapterBinding -Name 'WLAN' -ComponentID ms_tcpip6
@@ -294,7 +297,11 @@ Copy-Item "$env:APPDATA\com.follow\clash\profiles\378453338288558080.yaml.bak" `
 
 执行完在 FlClash 里重载配置。
 
-**紧急恢复**：FlClash 意外退出导致无法上网时，只需执行第一条命令即可恢复 DNS。
+**紧急恢复**：FlClash 意外退出导致无法上网时，只需执行第一条 `-ResetServerAddresses` 即可恢复 DNS。
+
+> **为什么用 `-ResetServerAddresses` 而不是改回 `192.168.0.1`**
+>
+> 写死网关地址在换网络后必然失效。实测踩过：拨号换网段后 WLAN 变成 `192.168.3.12`、网关 `192.168.3.1`，而 DNS 仍指 `192.168.0.1`，那个网段已不存在，所有域名解析超时——网页打不开，但 IP 直连正常。`-ResetServerAddresses` 交回 DHCP，换哪个网都能拿到当前网关，是唯一可复用的恢复方式。
 
 ---
 
@@ -386,7 +393,88 @@ rules:
 
 ---
 
-## 五、注意事项
+## 五、自动化：DNS 切换包装脚本
+
+### 为什么需要
+
+M3 的改动有代价。网卡 DNS 固定在 `198.18.0.2`，FlClash 一退出就连域名都解析不了。手工维护有两个坑：
+
+1. 忘记恢复。断网后要排查一轮才发现，而现象是「IP 能通、网页打不开」，容易误判
+2. 按「改回原网关」的方式恢复。换网络后网关已经变了，写死旧地址照样断网（实测踩过，见第三章）
+
+`flclash-start.bat` 把这件事做成闭环。启动时切过去，退出时按**原始状态**恢复。
+
+### 文件位置
+
+| 文件 | 作用 |
+|---|---|
+| `flclash-start.bat` | 入口。检查管理员权限后转调 PowerShell |
+| `flclash_dns_guard.ps1` | 切换与恢复逻辑。必须以 UTF-8 with BOM 保存 |
+
+PowerShell 的 BOM 不是风格问题。PowerShell 5.1 读取无 BOM 文件时按 ANSI 解析，中文字符串会乱码。改脚本时注意别把 BOM 去掉。
+
+### 用法
+
+```bat
+flclash-start.bat                          :: 正常使用
+flclash-start.bat -DryRun                  :: 只打印计划，不改配置、不启动程序
+flclash-start.bat -Recover                 :: 脚本被强杀后，还原 DNS
+flclash-start.bat -WaitSeconds 120 -InterfaceAlias WLAN
+```
+
+必须以管理员身份运行。非管理员时返回 `4`，不会修改任何配置。
+
+### 它做了什么
+
+| 步骤 | 动作 |
+|---|---|
+| 1 | 读注册表 `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{GUID}` 的 `EnableDHCP`，判定原 DNS 来自 DHCP 还是静态设置 |
+| 2 | 状态写入 `%LOCALAPPDATA%\ccguard\dns-state.json` |
+| 3 | 启动 FlClash。已在运行则跳过启动，直接接管 |
+| 4 | 轮询等待 TUN 网卡，读取其 DNS 地址。网卡已出现但没下发 DNS 时，按 fake-ip 网段推断 `.2` |
+| 5 | 把物理网卡 DNS 指向该地址，`Clear-DnsClientCache` 后立即解析验证 |
+| 6 | 验证失败就地回滚，返回码 `5` |
+| 7 | 等 FlClash 进程退出，按第 1 步记录的状态恢复，删除状态文件 |
+
+### 三个关键设计
+
+**恢复的是状态，不是地址。** `EnableDHCP=1` 时执行 `-ResetServerAddresses`，交回 DHCP；原本是静态地址才写回原来的列表。这样换网络后依然正确，直接避开了「写死网关」的坑。
+
+**先落盘再动手。** 状态文件在修改 DNS 之前写入。脚本被强杀时 `finally` 不执行，可用 `-Recover` 读该文件还原。
+
+**切换后立即验证。** 解析失败立刻回滚。不会停在一个断网状态等你发现。
+
+### 参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-InterfaceAlias` | 自动 | 物理网卡名。留空则取带默认路由、描述不含虚拟网卡关键词的网卡 |
+| `-FlClashExe` | 自动 | FlClash 路径。留空则按常见安装位置或运行中进程推断；显式指定但不存在时报错退出 |
+| `-WaitSeconds` | 90 | 等 TUN 就绪的最长秒数 |
+| `-DryRun` | 关 | 只打印计划 |
+| `-Recover` | 关 | 只恢复 DNS，不启动程序 |
+| `-KeepDns` | 关 | 退出后保留内核 DNS。仅调试用，会导致断网 |
+
+### 返回码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 正常结束 |
+| `1` | 脚本文件缺失（由 bat 判定） |
+| `2` | 参数或环境错误，如网卡名、FlClash 路径不存在 |
+| `3` | 规定时间内 TUN 未就绪，DNS 未修改 |
+| `4` | 非管理员权限 |
+| `5` | 切换后解析失败，已自动回滚 |
+
+### 未覆盖
+
+- **IPv6 绑定不处理**。仍按 M4 手工禁用与恢复
+- **脚本被任务管理器强杀时不自动恢复**。用 `-Recover` 补救
+- **FlClash 冷启动可能停在未连接状态**。需在界面点一下开启，脚本会继续等 TUN，直到 `-WaitSeconds` 超时
+
+---
+
+## 六、注意事项
 
 1. **订阅更新会覆盖**。FlClash 的 profile 是订阅产物，更新后 `dns` 段和 STUN 规则会丢，需要重新补。
 2. **FlClash 关闭即断网**。M3 让 DNS 依赖内核地址，先回滚再退出。
@@ -403,11 +491,12 @@ rules:
 |---|---|
 | CCGuard 已安装 | `%LOCALAPPDATA%\ccguard` |
 | CCGuard 命令入口 | `%LOCALAPPDATA%\ccguard\bin\ccguard-check.cmd`（另有 `-cli`、`-desktop`、`-kill`） |
-| CCGuard 源码 | `E:\26src\lib-fuxx-claude` |
-| 检查脚本 | `E:\26src\lib-fuxx-claude\net_check.py` |
+| CCGuard 源码 | 本仓库根目录 |
+| 检查脚本 | 仓库根目录 `net_check.py` |
+| DNS 切换脚本 | 仓库根目录 `flclash-start.bat`、`flclash_dns_guard.ps1` |
 | FlClash 实际加载配置 | `%APPDATA%\com.follow\clash\config.yaml`（由 profile 合并生成，勿手改） |
 | 配置备份 | `%APPDATA%\com.follow\clash\profiles\378453338288558080.yaml.bak` |
-| DNS 原值备份 | `%USERPROFILE%\ccguard-dns-backup.txt` |
+| DNS 切换状态文件 | `%LOCALAPPDATA%\ccguard\dns-state.json`（运行时生成，正常退出后自动删除） |
 
 ---
 

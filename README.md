@@ -208,7 +208,16 @@ Set-DnsClientServerAddress -InterfaceAlias 'WLAN' -ServerAddresses 198.18.0.2
 ipconfig /flushdns
 ```
 
-⚠️ 改完后 FlClash 不运行就没有 DNS，上不了网。恢复：把地址改回原值。
+⚠️ 改完后 FlClash 不运行就没有 DNS，上不了网。恢复必须交回 DHCP：
+
+```powershell
+Set-DnsClientServerAddress -InterfaceAlias 'WLAN' -ResetServerAddresses
+ipconfig /flushdns
+```
+
+**不要写成“改回原网关地址”**。写死的地址在换网络后必然失效：实测换网段后网关从 `192.168.0.1` 变成 `192.168.3.1`，旧地址属于一个已不存在的网段，所有域名解析超时，表现为“网页打不开但 IP 直连正常”。
+
+也可以直接用 `flclash-start.bat` 包装脚本，它会自动切换并在 FlClash 退出后恢复。
 
 ### 2. STUN 泄漏：国内 STUN 域名命中了直连规则
 
@@ -249,6 +258,60 @@ dns:
     - https://1.1.1.1/dns-query
     - https://dns.google/dns-query
 ```
+
+---
+
+## 自动切换 DNS（包装脚本）
+
+手工改网卡的代价不在命令难记，而在它把长期状态交给人保管。FlClash 一停、一换网，就得记着改回来，忘了就是全站解析失败。
+
+`flclash-start.bat` 把这个长期状态改成临时闭环。
+
+```bat
+flclash-start.bat             :: 启动 FlClash，TUN 就绪后切 DNS，退出时自动恢复
+flclash-start.bat -DryRun     :: 只打印计划，不改配置、不启动程序
+flclash-start.bat -Recover    :: 脚本被强杀后，用它还原 DNS
+```
+
+需要右键「以管理员身份运行」，修改网卡 DNS 必须有管理员权限。
+
+流程：
+
+1. 把物理网卡当前 DNS 状态写入 `%LOCALAPPDATA%\ccguard\dns-state.json`，含 `EnableDHCP` 标记
+2. 启动 FlClash。已在运行则跳过启动，直接接管
+3. 轮询等待 TUN 网卡出现，读取它的 DNS 地址；网卡已出现但没下发 DNS 时，按 fake-ip 网段推断 `.2`
+4. 把物理网卡 DNS 指向该地址，立即验证解析。失败就地回滚，不会停在断网状态
+5. 等 FlClash 进程退出
+6. 恢复 DNS：原本是 DHCP 走 `-ResetServerAddresses`，原本是静态地址则写回原值
+
+关键在最后一步。脚本恢复的是**原始状态**，不是某个写死的地址，所以换网络后依然正确。
+
+参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `-InterfaceAlias` | 自动 | 物理网卡名。留空则取带默认路由的非虚拟网卡 |
+| `-FlClashExe` | 自动 | FlClash 路径。留空则按常见安装位置或运行中进程推断 |
+| `-WaitSeconds` | 90 | 等 TUN 就绪的最长秒数 |
+| `-DryRun` | 关 | 只打印计划，不动配置 |
+| `-Recover` | 关 | 只恢复 DNS，不启动程序 |
+| `-KeepDns` | 关 | 退出后保留内核 DNS，仅调试用，会导致断网 |
+
+返回码：
+
+| 码 | 含义 |
+| --- | --- |
+| 0 | 正常结束 |
+| 2 | 参数或环境错误（网卡名、FlClash 路径不存在） |
+| 3 | 规定时间内 TUN 未就绪，DNS 未修改 |
+| 4 | 非管理员权限 |
+| 5 | 切换后解析失败，已自动回滚 |
+
+注意事项：
+
+- 脚本被任务管理器强杀时，`finally` 不会执行。用 `-Recover` 补救。
+- FlClash 冷启动后可能停在未连接状态。需在界面点一下开启，脚本会继续等 TUN。
+- 脚本只处理 DNS。IPv6 绑定仍需按上一节手动禁用或恢复。
 
 ---
 
@@ -302,6 +365,8 @@ install.py          macOS 安装/迁移/卸载
 install_win.py      Windows 安装/卸载与 PATH 登记
 build_release.py    macOS 分发包构建
 background-access.sh  macOS 后台状态只读授权
+flclash-start.bat   DNS 切换包装脚本入口（Windows，需管理员）
+flclash_dns_guard.ps1  DNS 切换与恢复逻辑
 tests/              单元测试
 docs/               附加说明（出口防泄漏配置）
 ```
