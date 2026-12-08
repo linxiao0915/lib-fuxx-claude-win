@@ -29,13 +29,13 @@
 | M1 | FlClash profile 的 `dns` 段 | 无 `dns` 段，使用默认国内 DoH（doh.pub / alidns），DNS 全部 CN |
 | M2 | FlClash profile 的 `rules` | `stun.miwifi.com` 命中 `GEOIP,CN,DIRECT`，UDP 从真实出口发出 |
 | M3 | WLAN 网卡 DNS | 指向路由器 `192.168.0.1`，本地子网路由绕过 TUN，DNS 交给电信 |
-| M4 | WLAN 网卡 IPv6 绑定 | 持有电信公网 IPv6 `240e:87c:c8a:...` 且绕代理直连，既是泄漏面又触发警告 |
+| M4 | WLAN 网卡 IPv6 绑定 | 持有电信公网 IPv6 `2001:db8:0:1:...` 且绕代理直连，既是泄漏面又触发警告 |
 
 **改动前后对比**：
 
 | 检测项 | 改动前 | 改动后 |
 |---|---|---|
-| 出口 IP | `107.173.50.15` US | 不变 |
+| 出口 IP | `198.51.100.10` US | 不变 |
 | Claude 链路 | US/ORD 一致 | 不变 |
 | STUN 防漏 | `UDP 4/5 & TCP 3/3 (CN/US)` 报错 | `UDP 5/5 & TCP 3/3 (US)` 正常 |
 | IPv6 路径 | 警告，本机未确认 | 正常，本机无路由 |
@@ -50,7 +50,7 @@
 
 `%APPDATA%\com.follow\clash\profiles\378453338288558080.yaml`，文件开头（现第 1–14 行）。
 
-完整路径：`C:\Users\Administrator\AppData\Roaming\com.follow\clash\profiles\378453338288558080.yaml`
+完整路径：`%APPDATA%\com.follow\clash\profiles\378453338288558080.yaml`
 
 ### 原始问题
 
@@ -104,7 +104,7 @@ dns:
 
 ### 原始问题
 
-`stun.miwifi.com` 解析出国内 IP，命中 `GEOIP,CN,DIRECT` 走直连。STUN 采样因此拿到真实出口 `203.168.22.22`（CN），该项报错。实测改前为 `UDP 4/5 & TCP 3/3 (CN/US)`。
+`stun.miwifi.com` 解析出国内 IP，命中 `GEOIP,CN,DIRECT` 走直连。STUN 采样因此拿到真实出口 `198.51.100.22`（CN），该项报错。实测改前为 `UDP 4/5 & TCP 3/3 (CN/US)`。
 
 ### 具体改动
 
@@ -171,7 +171,7 @@ Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {$_.ServerAddresse
 
 ### 执行步骤
 
-1. 记录原值（本次为 `192.168.0.1`，已存于 `C:\Users\Administrator\ccguard-dns-backup.txt`）
+1. 记录原值（本次为 `192.168.0.1`，已存于 `%USERPROFILE%\ccguard-dns-backup.txt`）
 2. 执行上面两条命令
 3. 立刻验证解析与外网连通，确认没断网
 
@@ -191,7 +191,7 @@ Resolve-DnsName example.com -Type A
 
 - **FlClash 不运行就没有 DNS，上不了网**。退出前先按「回滚」章节恢复
 - 换 WiFi 后 DHCP 会重新下发 DNS，需重设
-- 原值备份：`C:\Users\Administrator\ccguard-dns-backup.txt`，内容 `192.168.0.1`
+- 原值备份：`%USERPROFILE%\ccguard-dns-backup.txt`，内容 `192.168.0.1`
 
 ---
 
@@ -203,7 +203,7 @@ WLAN 网卡 `ms_tcpip6` 协议绑定。
 
 ### 原始问题
 
-WLAN 持有电信公网 IPv6 `240e:87c:c8a:8841:...`，且有 `::/0` 默认路由，但实际不通（`getaddrinfo failed` + 握手超时）。两个后果：
+WLAN 持有电信公网 IPv6 `2001:db8:0:1:...`，且有 `::/0` 默认路由，但实际不通（`getaddrinfo failed` + 握手超时）。两个后果：
 
 1. 真实 IPv6 出口绕代理直连，本身是泄漏面
 2. `net_check.py` 判为「有本机路由」而去探测，探不通只能记警告
@@ -303,7 +303,7 @@ Copy-Item "$env:APPDATA\com.follow\clash\profiles\378453338288558080.yaml.bak" `
 ### 保存路径
 
 ```
-C:\Users\Administrator\AppData\Roaming\com.follow\clash\profiles\378453338288558080.yaml
+%APPDATA%\com.follow\clash\profiles\378453338288558080.yaml
 ```
 
 环境变量形式：
@@ -392,7 +392,7 @@ rules:
 2. **FlClash 关闭即断网**。M3 让 DNS 依赖内核地址，先回滚再退出。
 3. **换网络要重设**。新 WiFi 的 DHCP 会重新下发 DNS，需重跑 M3。
 4. **以太网网卡仍指向 `8.8.8.8, 114.114.114.114`**。当前网卡断开，不影响检测。插网线后 DNS 会重新泄漏，届时按 M3 同样处理。
-5. **出口仍是机房 IP**。`107.173.50.15` / AS36352 属 ColoCrossing 云机房。加 `--warn-datacenter` 会额外告警。这是客观属性，改配置消不掉。
+5. **出口仍是机房 IP**。`198.51.100.10` / AS36352 属 ColoCrossing 云机房。加 `--warn-datacenter` 会额外告警。这是客观属性，改配置消不掉。
 6. **检查全绿不等于服务端接受**。CCGuard 只验证本机出口与泄漏面。Claude 服务端是否放行这套特征，无法在本机确认。
 
 ---
@@ -407,7 +407,7 @@ rules:
 | 检查脚本 | `E:\26src\lib-fuxx-claude\net_check.py` |
 | FlClash 实际加载配置 | `%APPDATA%\com.follow\clash\config.yaml`（由 profile 合并生成，勿手改） |
 | 配置备份 | `%APPDATA%\com.follow\clash\profiles\378453338288558080.yaml.bak` |
-| DNS 原值备份 | `C:\Users\Administrator\ccguard-dns-backup.txt` |
+| DNS 原值备份 | `%USERPROFILE%\ccguard-dns-backup.txt` |
 
 ---
 
