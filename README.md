@@ -6,7 +6,7 @@
 >
 > 本仓库新增内容：`ccguard_win.py`、`install_win.py`、三个 Windows `.bat` 入口，以及 `ccguard.py` 的平台分派分支。
 
-适用于 macOS 与 Windows 的 Claude 终端辅助工具：检查当前网络出口，确认后启动 Claude CLI / Desktop，以及正常退出后清理残留进程。这个仓库 `lib-fuxx-claude` 是实现和安装包的源码入口。
+适用于 macOS 与 Windows 的 Claude 终端辅助工具：检查当前网络出口，确认后启动 Claude CLI / Desktop，以及正常退出后清理残留进程。这个仓库 `lib-fuxx-claude-win` 是实现和安装包的源码入口。
 
 只使用 Python 标准库，无需 `pip install`。安装后的程序是独立副本，不依赖仓库或原工作区路径；也不会安装 Claude、复制账号或迁移聊天记录。
 
@@ -26,8 +26,8 @@
 需要 **macOS、Python 3.9 或以上版本**。启动对应客户端前，请另外安装 Claude 原生 CLI 或 Claude Desktop；单独检查网络不需要安装 Claude。
 
 ```sh
-git clone https://github.com/QingC2206/lib-fuxx-claude.git
-cd lib-fuxx-claude
+git clone https://github.com/linxiao0915/lib-fuxx-claude-win.git
+cd lib-fuxx-claude-win
 bash install.sh
 ```
 
@@ -77,8 +77,8 @@ Windows 版保留四个命令的语义，入口改为 `.cmd`，底层全部换�
 需要 **Windows 10/11、Python 3.9 或以上版本**，不需要管理员权限，也不调用任何 macOS 工具或路径。
 
 ```bat
-git clone https://github.com/QingC2206/lib-fuxx-claude.git
-cd lib-fuxx-claude
+git clone https://github.com/linxiao0915/lib-fuxx-claude-win.git
+cd lib-fuxx-claude-win
 install.bat
 ```
 
