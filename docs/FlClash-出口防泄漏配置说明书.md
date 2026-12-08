@@ -434,15 +434,19 @@ flclash-start.bat -WaitSeconds 120 -InterfaceAlias WLAN
 | 4 | 轮询等待 TUN 网卡，读取其 DNS 地址。网卡已出现但没下发 DNS 时，按 fake-ip 网段推断 `.2` |
 | 5 | 把物理网卡 DNS 指向该地址，`Clear-DnsClientCache` 后立即解析验证 |
 | 6 | 验证失败就地回滚，返回码 `5` |
-| 7 | 等 FlClash 进程退出，按第 1 步记录的状态恢复，删除状态文件 |
+| 7 | 等待结束，按第 1 步记录的状态恢复，删除状态文件 |
 
-### 三个关键设计
+第 7 步的「结束」有两个判据：FlClash 进程退出，或 TUN 网卡消失超过 `-TunGoneSeconds`（默认 10 秒）。原因见下方设计说明。
+
+### 四个关键设计
 
 **恢复的是状态，不是地址。** `EnableDHCP=1` 时执行 `-ResetServerAddresses`，交回 DHCP；原本是静态地址才写回原来的列表。这样换网络后依然正确，直接避开了「写死网关」的坑。
 
 **先落盘再动手。** 状态文件在修改 DNS 之前写入。脚本被强杀时 `finally` 不执行，可用 `-Recover` 读该文件还原。
 
 **切换后立即验证。** 解析失败立刻回滚。不会停在一个断网状态等你发现。
+
+**等待看 TUN，不只看进程。** 实测发现：FlClash 关闭窗口只是缩到托盘，进程仍在，但 TUN 网卡已拆除。只判断进程是否退出，脚本会一直等下去，而 DNS 指着已消失的内核地址，等于断网。所以等待循环同时监控 TUN，消失超过阈值就判定代理已关闭并恢复。
 
 ### 参数
 
@@ -451,6 +455,7 @@ flclash-start.bat -WaitSeconds 120 -InterfaceAlias WLAN
 | `-InterfaceAlias` | 自动 | 物理网卡名。留空则取带默认路由、描述不含虚拟网卡关键词的网卡 |
 | `-FlClashExe` | 自动 | FlClash 路径。留空则按常见安装位置或运行中进程推断；显式指定但不存在时报错退出 |
 | `-WaitSeconds` | 90 | 等 TUN 就绪的最长秒数 |
+| `-TunGoneSeconds` | 10 | TUN 消失持续多久判定代理已关闭 |
 | `-DryRun` | 关 | 只打印计划 |
 | `-Recover` | 关 | 只恢复 DNS，不启动程序 |
 | `-KeepDns` | 关 | 退出后保留内核 DNS。仅调试用，会导致断网 |

@@ -281,10 +281,12 @@ flclash-start.bat -Recover    :: 脚本被强杀后，用它还原 DNS
 2. 启动 FlClash。已在运行则跳过启动，直接接管
 3. 轮询等待 TUN 网卡出现，读取它的 DNS 地址；网卡已出现但没下发 DNS 时，按 fake-ip 网段推断 `.2`
 4. 把物理网卡 DNS 指向该地址，立即验证解析。失败就地回滚，不会停在断网状态
-5. 等 FlClash 进程退出
+5. 等待结束，判据有两个：FlClash 进程退出，或 TUN 网卡消失超过 `-TunGoneSeconds`（默认 10 秒）
 6. 恢复 DNS：原本是 DHCP 走 `-ResetServerAddresses`，原本是静态地址则写回原值
 
 关键在最后一步。脚本恢复的是**原始状态**，不是某个写死的地址，所以换网络后依然正确。
+
+第 5 步的双判据不是多余的。FlClash 关闭窗口只会缩到托盘，进程还在，但 TUN 已经拆掉——此时 DNS 指着不存在的内核地址，等于断网。只看进程是否退出会一直卡在这个状态。
 
 参数：
 
@@ -293,6 +295,7 @@ flclash-start.bat -Recover    :: 脚本被强杀后，用它还原 DNS
 | `-InterfaceAlias` | 自动 | 物理网卡名。留空则取带默认路由的非虚拟网卡 |
 | `-FlClashExe` | 自动 | FlClash 路径。留空则按常见安装位置或运行中进程推断 |
 | `-WaitSeconds` | 90 | 等 TUN 就绪的最长秒数 |
+| `-TunGoneSeconds` | 10 | TUN 消失持续多久判定代理已关闭 |
 | `-DryRun` | 关 | 只打印计划，不动配置 |
 | `-Recover` | 关 | 只恢复 DNS，不启动程序 |
 | `-KeepDns` | 关 | 退出后保留内核 DNS，仅调试用，会导致断网 |
@@ -310,8 +313,9 @@ flclash-start.bat -Recover    :: 脚本被强杀后，用它还原 DNS
 注意事项：
 
 - 脚本被任务管理器强杀时，`finally` 不会执行。用 `-Recover` 补救。
-- FlClash 冷启动后可能停在未连接状态。需在界面点一下开启，脚本会继续等 TUN。
+- FlClash 冷启动后可能停在未连接状态。需在界面点一下开启，脚本会继续等 TUN，直到超时。
 - 脚本只处理 DNS。IPv6 绑定仍需按上一节手动禁用或恢复。
+- 从托盘退出 FlClash 后，若想恢复防泄漏状态，需要重跑脚本。
 
 ---
 

@@ -15,12 +15,14 @@ param(
     # FlClash 主程序路径，留空则按常见路径与运行中进程推断
     [string]$FlClashExe = '',
 
-    # 等待 TUN 网卡就绪的最长秒数
+    # 等待 TUN 就绪的最长秒数
     [int]$WaitSeconds = 90,
+
+    # TUN 消失持续多少秒判定为代理已关闭（FlClash 关窗口只缩到托盘，TUN 会拆掉）
+    [int]$TunGoneSeconds = 10,
 
     # 只打印将要执行的动作，不修改任何配置、不启动程序
     [switch]$DryRun,
-
     # FlClash 退出后保留内核 DNS 不恢复（仅调试用，会导致断网）
     [switch]$KeepDns,
 
@@ -214,7 +216,7 @@ if ($DryRun) {
     Write-Host "[DryRun] 未修改任何配置。计划：" -ForegroundColor Yellow
     Write-Host "  1. 启动 FlClash（若未运行），等待 TUN 就绪（最多 $WaitSeconds 秒）"
     Write-Host "  2. 把 $($state.InterfaceAlias) 的 DNS 指向内核地址"
-    Write-Host "  3. 等待 FlClash 退出"
+    Write-Host "  3. 等待 FlClash 退出；若 TUN 消失超过 ${TunGoneSeconds} 秒也判定代理已关闭"
     Write-Host "  4. 恢复 DNS：$(if ($state.EnableDHCP -eq 1) { '交回 DHCP 自动获取' } else { '写回 ' + ($state.DnsServers -join ', ') })"
     exit 0
 }
@@ -274,12 +276,39 @@ try {
     }
 
     if ($proc) {
-        Write-Host "[等待] FlClash 退出后自动恢复 DNS（Ctrl+C 也会恢复）..." -ForegroundColor Cyan
-        Wait-Process -Id $proc.Id -ErrorAction SilentlyContinue
+        $procId = $proc.Id
     }
     else {
-        # 未取得进程句柄时，轮询进程是否存在
-        while (Get-Process -Name 'FlClash' -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }
+        $procId = $null
+    }
+
+    Write-Host "[等待] FlClash 退出后自动恢复 DNS（Ctrl+C 也会恢复）..." -ForegroundColor Cyan
+
+    # 双重判据：进程结束，或 TUN 消失超过阈值。
+    # FlClash 关闭窗口只会缩到托盘、进程仍在，但 TUN 已拆除——
+    # 此时 DNS 指着已不存在的内核地址，若不处理就是断网。
+    $tunGoneSince = $null
+    while ($true) {
+        $alive = if ($procId) {
+            [bool](Get-Process -Id $procId -ErrorAction SilentlyContinue)
+        }
+        else {
+            [bool](Get-Process -Name 'FlClash' -ErrorAction SilentlyContinue)
+        }
+        if (-not $alive) { break }
+
+        if (Get-TunInterface) {
+            $tunGoneSince = $null
+        }
+        elseif ($null -eq $tunGoneSince) {
+            $tunGoneSince = Get-Date
+        }
+        elseif (((Get-Date) - $tunGoneSince).TotalSeconds -ge $TunGoneSeconds) {
+            Write-Host "[提示] TUN 网卡已消失 ${TunGoneSeconds}s，判定代理已关闭，恢复 DNS。" -ForegroundColor Yellow
+            break
+        }
+
+        Start-Sleep -Seconds 2
     }
 }
 finally {
