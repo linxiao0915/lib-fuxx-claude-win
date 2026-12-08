@@ -19,7 +19,8 @@
 7. [回滚](#三回滚)
 8. [完整配置文件](#四完整配置文件)
 9. [自动化：DNS 切换包装脚本](#五自动化dns-切换包装脚本)
-10. [注意事项](#六注意事项)
+10. [DNS 自愈守护](#六dns-自愈守护)
+11. [注意事项](#七注意事项)
 
 ---
 
@@ -479,7 +480,113 @@ flclash-start.bat -WaitSeconds 120 -InterfaceAlias WLAN
 
 ---
 
-## 六、注意事项
+## 六、DNS 自愈守护
+
+### 要解决的问题
+
+M3 把 DNS 指向内核地址。只要 FlClash 没在运行，这个地址就无人应答。包装脚本能覆盖正常启停，但覆盖不了这些情况：
+
+- 脚本被任务管理器强杀，`finally` 没执行
+- 断电、蓝屏、进程崩溃
+- 手工改过 DNS 之后忘了恢复
+
+结果都是同一个：**FlClash 没开，网页打不开，但 ping IP 正常**。用户很难第一时间归因到 DNS。
+
+### 判定条件
+
+两个条件同时满足才动手：
+
+1. 网卡 DNS 落在 `198.18.0.0/16`
+2. 当前不存在 TUN 网卡
+
+第一条限定了范围。`198.18.x` 是 fake-ip 段，正常情况下只由 TUN 提供。指向这个段而 TUN 不在，必然是残留。
+
+第二条避免了误伤。TUN 还在说明内核在工作，此时 DNS 指向它是正确的。
+
+不用「FlClash 进程是否存在」作判据，是因为换成其他 mihomo 客户端会失效。判网卡比判进程更本质。
+
+### 动作
+
+```powershell
+Set-DnsClientServerAddress -InterfaceIndex <ifIndex> -ResetServerAddresses
+Clear-DnsClientCache
+```
+
+交回 DHCP，不写死任何地址。修复后再读一次，若仍落在 `198.18.0.0/16` 则记失败，返回码 `1`。
+
+### 部署
+
+```bat
+selfheal-setup.bat      :: 部署，需管理员权限
+selfheal-remove.bat     :: 移除
+```
+
+`selfheal-setup.bat` 会先把脚本复制到 `%LOCALAPPDATA%\ccguard\lib\ccguard\`，再注册计划任务。重复执行是幂等的，会覆盖同名任务。也可以直接调脚本本身：
+
+```powershell
+$s = "$env:LOCALAPPDATA\ccguard\lib\ccguard\ccguard_dns_selfheal.ps1"
+& $s -Install
+& $s -Uninstall
+```
+
+任务定义要点：
+
+| 项 | 值 |
+|---|---|
+| 任务名 | `CCGuard DNS Self-Heal` |
+| 触发器 | `LogonTrigger` + `CalendarTrigger` 每 5 分钟无限重复 |
+| 运行身份 | 当前用户，`HighestAvailable`，`InteractiveToken` |
+| 动作 | `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File <脚本>` |
+| 超时 | 2 分钟 |
+| 多实例 | `IgnoreNew` |
+
+两个实现上的坑，都是实测踩到的：
+
+**不能用 `schtasks`。** 部分环境把 `schtasks.exe` 列入程序黑名单，直接拒绝执行。改用 `Register-ScheduledTask`。
+
+**`-RepetitionDuration` 不能取最大值。** `[TimeSpan]::MaxValue` 会生成 `P99999999DT23H59M59S`，超出任务计划 XML 的合法范围，报 `0x80041318`。改用 XML 定义，`Repetition` 只给 `Interval`、不给 `Duration`，即为无限重复。
+
+### 手工操作
+
+```powershell
+$s = "$env:LOCALAPPDATA\ccguard\lib\ccguard\ccguard_dns_selfheal.ps1"
+
+& $s -CheckOnly -Verbose      # 只读检查
+& $s -Verbose                 # 运行一次并显示详情
+& $s                          # 静默运行（计划任务用）
+
+Get-Content "$env:LOCALAPPDATA\ccguard\dns-selfheal.log" -Tail 20
+Unregister-ScheduledTask -TaskName 'CCGuard DNS Self-Heal' -Confirm:$false
+```
+
+### 返回码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 状态正常，或已修复 |
+| `1` | 发现异常但修复后仍不合法，或修复抛错 |
+| `4` | 非管理员权限 |
+
+### 实测记录
+
+| 步骤 | 结果 |
+|---|---|
+| 手工把 WLAN DNS 设为 `198.18.0.2` | 解析超时，网页打不开 |
+| 触发计划任务 | `LastTaskResult = 0x0`，8 秒内完成 |
+| 修复后 | DNS = `192.168.3.1`，解析恢复正常 |
+| `selfheal-remove.bat` | 任务被移除，查询返回不存在 |
+| `selfheal-setup.bat` 重新部署 | 任务恢复 `Ready`，2 个触发器 |
+
+正常状态下静默运行无任何输出、不写日志，不留巡检痕迹。
+
+### 未覆盖
+
+- TUN 网卡存在但内核已失效（网卡残留）：判定条件不会触发。这种情况 FlClash 退出时通常会清理网卡，概率低
+- IPv6 绑定不处理
+
+---
+
+## 七、注意事项
 
 1. **订阅更新会覆盖**。FlClash 的 profile 是订阅产物，更新后 `dns` 段和 STUN 规则会丢，需要重新补。
 2. **FlClash 关闭即断网**。M3 让 DNS 依赖内核地址，先回滚再退出。

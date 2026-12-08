@@ -319,6 +319,53 @@ flclash-start.bat -Recover    :: 脚本被强杀后，用它还原 DNS
 
 ---
 
+## 不开代理也不断网：DNS 自愈守护
+
+包装脚本降低了风险，但没有消除。以下情况仍可能让网卡 DNS 停在 `198.18.x`，而 TUN 已经不在：
+
+- 脚本被任务管理器强杀
+- 断电、蓝屏、进程崩溃
+- 手工按文中的命令改过 DNS，之后忘了恢复
+
+这些情况下解析全部超时，表现为「IP 能通、网页打不开」。`ccguard_dns_selfheal.ps1` 专门处理这一种故障。
+
+**判定条件**：网卡 DNS 落在 `198.18.0.0/16`（fake-ip 段，只由 TUN 提供），且当前不存在 TUN 网卡。两个条件同时满足才动手，避免误伤正常状态。
+
+**动作**：`Set-DnsClientServerAddress -ResetServerAddresses`，交回 DHCP 自动获取。
+
+**部署**：注册为计划任务 `CCGuard DNS Self-Heal`，登录时触发一次，之后每 5 分钟巡检一次。需要管理员权限。
+
+```bat
+selfheal-setup.bat      :: 部署守护
+selfheal-remove.bat     :: 移除守护
+```
+
+脚本会复制到 `%LOCALAPPDATA%\ccguard\lib\ccguard\`，再注册任务。重复执行幂等。
+
+手工操作：
+
+```powershell
+$s = "$env:LOCALAPPDATA\ccguard\lib\ccguard\ccguard_dns_selfheal.ps1"
+
+& $s -CheckOnly -Verbose      # 只读检查
+& $s -Verbose                 # 运行一次并显示详情
+& $s                          # 静默运行（计划任务用）
+& $s -Install                 # 部署
+& $s -Uninstall               # 移除
+
+Get-Content "$env:LOCALAPPDATA\ccguard\dns-selfheal.log" -Tail 20
+```
+
+返回码：`0` 正常或已修复，`1` 发现异常但修复失败，`4` 非管理员权限。
+
+守护只在异常时写日志，正常巡检不留痕迹。日志文件保留最近 200 行。
+
+实测：把 DNS 手工设为 `198.18.0.2` 制造故障，触发计划任务后 8 秒内恢复为 `192.168.3.1`，解析立即正常，任务返回码 `0x0`。卸载与重新部署同样验证过。
+
+两个实现细节值得记一笔：部分环境把 `schtasks.exe` 列入程序黑名单，只能走 `Register-ScheduledTask`；`-RepetitionDuration ([TimeSpan]::MaxValue)` 会生成超范围的 `P99999999DT23H59M59S` 并报 `0x80041318`，所以任务用 XML 定义、重复间隔只给 `Interval`。
+
+---
+
 ## macOS 用法
 
 需要 **macOS + Python 3.9 或以上**。普通用户安装，不需要 `sudo`。
@@ -371,6 +418,9 @@ build_release.py    macOS 分发包构建
 background-access.sh  macOS 后台状态只读授权
 flclash-start.bat   DNS 切换包装脚本入口（Windows，需管理员）
 flclash_dns_guard.ps1  DNS 切换与恢复逻辑
+ccguard_dns_selfheal.ps1  DNS 自愈守护（巡检 + 部署/卸载）
+selfheal-setup.bat  部署自愈守护（Windows，需管理员）
+selfheal-remove.bat 移除自愈守护
 tests/              单元测试
 docs/               附加说明（出口防泄漏配置）
 ```
