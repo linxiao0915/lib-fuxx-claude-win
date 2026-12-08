@@ -261,6 +261,69 @@ dns:
 
 ---
 
+## 什么时候需要开启
+
+三块功能可以分开用，不必全开。先看你要做什么：
+
+| 功能 | 该开的场景 | 不必开的场景 |
+| --- | --- | --- |
+| `ccguard-check` 等四个命令 | 要用 Claude CLI / Desktop，想先确认出口地域和泄漏面 | 不用 Claude，只是浏览网页 |
+| DNS 接管 + 禁用 IPv6 | 长期挂 FlClash 的 TUN，需要堵住 DNS、UDP、IPv6 三条泄漏路径 | 日常上网；FlClash 偶尔开；经常换 WiFi 或插网线 |
+| DNS 自愈守护 | 已接管 DNS，担心脚本被强杀、断电后把自己关在断网状态 | 没接管 DNS，或长期关着 FlClash |
+
+判断成本很低，先跑一次只读的状态查询：
+
+```bat
+guard-status.bat
+```
+
+它会告诉你 TUN 是否就绪、网卡 DNS 有没有被接管、IPv6 状态、守护是否在跑。看完再决定要不要 `guard-on.bat`。
+
+**不建议长期开着的两种情况**：
+
+- FlClash 十天半月才开一次。接管期间 FlClash 一停就断网，靠自愈守护兜底也只是缩短断网时间，不如不开。
+- 经常换网络。换 WiFi 或插网线后 DHCP 会重新下发，需要重跑 `guard-on.bat` 才能覆盖新网卡，忘了就会漏。
+
+需要长期稳定挂代理、且机器位置固定时，开着最省心。
+
+---
+
+## 一键开关
+
+```bat
+guard-status.bat      :: 只读查看，不需要管理员
+guard-on.bat          :: 启用：接管 DNS + 禁用 IPv6 + 安装自愈守护
+guard-off.bat         :: 关闭：全部还原到启用前的状态
+```
+
+三个入口都需要 `ccguard_guard.ps1` 在同目录。`guard-on.bat` 和 `guard-off.bat` 要右键「以管理员身份运行」。
+
+`guard-on.bat` 做四件事：
+
+1. 检查 TUN 是否就绪。没连上直接拒绝，**不改任何配置**，返回码 `3`
+2. 把每块物理网卡当前的 DNS 来源（`EnableDHCP` 与 `NameServer`）和 IPv6 开关状态写入 `%LOCALAPPDATA%\ccguard\guard-state.json`
+3. 网卡 DNS 指向 TUN 的内核地址，禁用这些网卡的 IPv6 协议绑定
+4. 安装自愈守护任务，然后验证域名解析。解析失败就地回滚，返回码 `5`
+
+`guard-off.bat` 按备份**逆序还原**：先恢复 DNS（断网根因在这里，优先处理），再恢复 IPv6 绑定，最后移除守护任务和启动器。没有备份也能跑，按「交回 DHCP + 启用 IPv6」处理。
+
+返回码：
+
+| 码 | 含义 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 缺少 `ccguard_guard.ps1` |
+| 2 | 没找到可处理的物理网卡 |
+| 3 | TUN 未就绪，未做任何修改 |
+| 4 | 非管理员权限 |
+| 5 | 切换后解析失败，已自动回滚 |
+
+一个使用上的边界：`guard-on.bat` 只处理**当时的**物理网卡。之后插上网线、或连上新的无线网络，新网卡不在备份里，需要重跑一次才能覆盖。`guard-off.bat` 遇到不在备份里的网卡，按 DHCP 与启用 IPv6 处理。
+
+`ccguard_guard.ps1` 和 `flclash_dns_guard.ps1` 操作同一组网卡设置，**不要同时用**。前者管「手动长期开关」，后者管「随 FlClash 启停自动切换」。
+
+---
+
 ## 自动切换 DNS（包装脚本）
 
 手工改网卡的代价不在命令难记，而在它把长期状态交给人保管。FlClash 一停、一换网，就得记着改回来，忘了就是全站解析失败。
@@ -425,6 +488,10 @@ flclash_dns_guard.ps1  DNS 切换与恢复逻辑
 ccguard_dns_selfheal.ps1  DNS 自愈守护（巡检 + 部署/卸载）
 selfheal-setup.bat  部署自愈守护（Windows，需管理员）
 selfheal-remove.bat 移除自愈守护
+ccguard_guard.ps1   防泄漏总开关（DNS 接管 + IPv6 + 守护，一键启停）
+guard-on.bat        一键启用（Windows，需管理员）
+guard-off.bat       一键关闭（Windows，需管理员）
+guard-status.bat    只读状态查询
 tests/              单元测试
 docs/               附加说明（出口防泄漏配置）
 ```
