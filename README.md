@@ -1,5 +1,11 @@
 # CCGuard
 
+> **本仓库来源**：本项目基于 [QingC2206/lib-fuxx-claude](https://github.com/QingC2206/lib-fuxx-claude) 修改，在原 macOS 实现之上新增 Windows 平台支持。
+>
+> 原始的 `net_check.py` 网络检查逻辑、macOS 端命令实现与安装方式由上游作者编写，遵循原仓库 [LICENSE](LICENSE)。上游地址：https://github.com/QingC2206/lib-fuxx-claude
+>
+> 本仓库新增内容：`ccguard_win.py`、`install_win.py`、三个 Windows `.bat` 入口，以及 `ccguard.py` 的平台分派分支。
+
 适用于 macOS 与 Windows 的 Claude 终端辅助工具：检查当前网络出口，确认后启动 Claude CLI / Desktop，以及正常退出后清理残留进程。这个仓库 `lib-fuxx-claude` 是实现和安装包的源码入口。
 
 只使用 Python 标准库，无需 `pip install`。安装后的程序是独立副本，不依赖仓库或原工作区路径；也不会安装 Claude、复制账号或迁移聊天记录。
