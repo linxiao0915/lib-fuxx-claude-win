@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CCGuard: macOS Claude check, launch and quit commands. Standard library only.
+"""CCGuard: macOS / Windows Claude check, launch and quit commands. Standard library only.
 
 Launch: run the adjacent net_check.py, then require y (default n).
 Check: run net_check.py only, forwarding its arguments and exit status.
@@ -520,15 +520,24 @@ def main(arguments: Optional[List[str]] = None) -> int:
         return 2
     kind, forwarded = arguments[0], arguments[1:]
     if kind != "check" and forwarded in (["-h"], ["--help"]):
-        print("ccguard-kill [--dry-run]：正常退出、清理残留，连续观察后核验后台服务；可选一次性授权读取后台权限，不询问密码、不更改开关。"
-              "返回码 0=范围内未检出，1=有残留/失败，2=后台或归属未确认。" if kind == "kill" else
-              f"ccguard-{kind} [参数…]：先运行 net_check.py，再询问 [y/N]；参数原样传给 Claude。")
+        if kind == "kill" and sys.platform == "win32":
+            print("ccguard-kill [--dry-run]：正常退出、清理残留，连续观察后核验开机启动项。"
+                  "返回码 0=范围内未检出，1=有残留/失败，2=启动项或归属未确认。")
+        elif kind == "kill":
+            print("ccguard-kill [--dry-run]：正常退出、清理残留，连续观察后核验后台服务；可选一次性授权读取后台权限，不询问密码、不更改开关。"
+                  "返回码 0=范围内未检出，1=有残留/失败，2=后台或归属未确认。")
+        else:
+            print(f"ccguard-{kind} [参数…]：先运行 net_check.py，再询问 [y/N]；参数原样传给 Claude。")
         return 0
     if forwarded[:1] == ["--"]:
         forwarded = forwarded[1:]
     try:
+        if sys.platform == "win32":
+            # Windows 实现独立成模块，避免改动 macOS 分支的行为。
+            from ccguard_win import main_windows
+            return main_windows(kind, forwarded)
         if sys.platform != "darwin":
-            raise RuntimeError("这些命令仅用于 macOS")
+            raise RuntimeError("这些命令仅用于 macOS 和 Windows")
         if kind == "check":
             return check_network(forwarded)
         if kind == "kill":

@@ -218,3 +218,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local diagnostic output (contains real IP / ISP / resolver data)
+net_check_report.json
+report*.json
+
+# Windows build artifacts
+*.bak
+*.orig
+Thumbs.db
+desktop.ini
+

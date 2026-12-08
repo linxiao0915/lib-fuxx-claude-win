@@ -1,6 +1,6 @@
 # CCGuard
 
-适用于 macOS 的 Claude 终端辅助工具：检查当前网络出口，确认后启动 Claude CLI / Desktop，以及正常退出后清理残留进程。这个仓库 `lib-fuxx-claude` 是实现和安装包的源码入口。
+适用于 macOS 与 Windows 的 Claude 终端辅助工具：检查当前网络出口，确认后启动 Claude CLI / Desktop，以及正常退出后清理残留进程。这个仓库 `lib-fuxx-claude` 是实现和安装包的源码入口。
 
 只使用 Python 标准库，无需 `pip install`。安装后的程序是独立副本，不依赖仓库或原工作区路径；也不会安装 Claude、复制账号或迁移聊天记录。
 
@@ -55,6 +55,70 @@ bash install.sh --prefix "$HOME/.local" --no-path
 ```
 
 终端通过 PATH 找到四个 Shell 入口，再调用已安装的 Python 程序。删除下载的源码或解压目录不影响已安装命令。安装器支持 zsh 的 `.zshrc` 和 bash 的 `.bash_profile`，仅管理自己的 PATH 区块。
+
+## Windows 安装与命令
+
+Windows 版保留四个命令的语义，入口改为 `.cmd`，底层全部换成系统自带能力：
+
+| macOS 依赖 | Windows 替换 |
+| --- | --- |
+| `codesign` 签名核验 | `Get-AuthenticodeSignature`，要求状态为 Valid 且发布者为 Anthropic |
+| `/Applications/Claude.app` | 固定候选目录，加卸载注册表探测 |
+| `launchctl` / `sfltool` | 用户启动项：`HKCU` 的 Run 键与启动文件夹 |
+| `osascript` 正常退出 | `taskkill /T`，5 秒后 `/F` 强制清理 |
+| `libproc` / `ps` 归属核验 | WMI `Win32_Process` 加 `tasklist` 存活探测 |
+
+需要 **Windows 10/11、Python 3.9 或以上版本**，不需要管理员权限，也不调用任何 macOS 工具或路径。
+
+```bat
+git clone https://github.com/QingC2206/lib-fuxx-claude.git
+cd lib-fuxx-claude
+install.bat
+```
+
+默认安装到 `%LOCALAPPDATA%\ccguard`，生成 `bin\ccguard-*.cmd`，并把 `bin` 加入当前用户 PATH。原有条目和值类型（`REG_SZ` / `REG_EXPAND_SZ`）保持不变。安装后请**新开命令提示符窗口**，PATH 才会生效。
+
+默认会记录当前解释器。若它位于工具内置或临时目录，安装器会提示；建议显式指定长期 Python：
+
+```bat
+set CCGUARD_PYTHON=C:\Python312\python.exe
+install.bat
+```
+
+也可以传参：
+
+```bat
+install.bat --python "C:\Python312\python.exe" --prefix "%LOCALAPPDATA%\ccguard"
+install.bat --no-path
+uninstall.bat
+```
+
+`--no-path` 只复制文件，需手动把 `PREFIX\bin` 加入 PATH。卸载只移除未修改的文件和本工具登记的 PATH 条目，本地修改会保留并列出。
+
+### 一键启动脚本
+
+`ccguard-start.bat` 先执行网络检查，展示结果后询问 `[y/N]`，输入 `y` 才启动：
+
+```bat
+ccguard-start.bat
+ccguard-start.bat desktop
+ccguard-start.bat strict
+ccguard-start.bat desktop strict
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `desktop` | 启动 Claude Desktop，默认启动 Claude CLI |
+| `strict` | 只有检查全部通过（返回码 0）才允许启动 |
+
+默认行为与 macOS 一致：报错或警告仍由你确认，回车不启动。`strict` 是 Windows 版新增选项。
+
+### 与 macOS 的差异
+
+- Windows 没有 App 后台活动（BTM）模型。`ccguard-kill` 改为核验启动项，未发现时显示 `[OK] 开机启动项: 未发现 Claude 启动项`。
+- 桌面版依赖 Authenticode 签名。未签名或发布者不是 Anthropic 时拒绝启动。
+- 进程清理只覆盖当前用户可读的 Claude 进程。权限不足时返回 2，并提示以同一用户或管理员重试。
+- 不执行提权，不写系统目录，全部文件位于用户目录。
 
 ## 从旧命令迁移
 
