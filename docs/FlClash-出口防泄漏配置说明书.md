@@ -538,11 +538,14 @@ $s = "$env:LOCALAPPDATA\ccguard\lib\ccguard\ccguard_dns_selfheal.ps1"
 | 任务名 | `CCGuard DNS Self-Heal` |
 | 触发器 | `LogonTrigger` + `CalendarTrigger` 每 5 分钟无限重复 |
 | 运行身份 | 当前用户，`HighestAvailable`，`InteractiveToken` |
-| 动作 | `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File <脚本>` |
+| 动作 | `wscript.exe "<安装目录>\ccguard_dns_selfheal.vbs"` |
+| 隐藏 | `Settings.Hidden = true` |
 | 超时 | 2 分钟 |
 | 多实例 | `IgnoreNew` |
 
-两个实现上的坑，都是实测踩到的：
+三个实现上的坑，都是实测踩到的：
+
+**直接调 `powershell.exe` 会闪窗。** `-WindowStyle Hidden` 是 PowerShell 在进程创建后才隐藏自身窗口，计划任务每次触发仍会先闪一个控制台窗口，每 5 分钟一次很扰人。改为 `wscript.exe` 拉起 VBS 启动器，以 `0`（隐藏）方式 `Run` 子进程，子进程从一开始就没有可见窗口。VBS 用 `ScriptFullName` 推导同目录的 ps1，不写死绝对路径，内容保持纯 ASCII。
 
 **不能用 `schtasks`。** 部分环境把 `schtasks.exe` 列入程序黑名单，直接拒绝执行。改用 `Register-ScheduledTask`。
 

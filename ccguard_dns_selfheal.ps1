@@ -66,6 +66,13 @@ if ($Uninstall) {
     else {
         Write-Host "[提示] 未找到计划任务：$TaskName" -ForegroundColor Yellow
     }
+
+    # 顺手清掉隐藏启动器，避免留在安装目录里
+    $launcher = Join-Path (Join-Path $env:LOCALAPPDATA 'ccguard\lib\ccguard') 'ccguard_dns_selfheal.vbs'
+    if (Test-Path -LiteralPath $launcher) {
+        Remove-Item -LiteralPath $launcher -Force
+        Write-Host "[OK] 已删除启动器：$launcher" -ForegroundColor Green
+    }
     exit 0
 }
 
@@ -83,6 +90,35 @@ if ($Install) {
 
     $user = "$env:USERDOMAIN\$env:USERNAME"
     $start = (Get-Date).AddMinutes(1).ToString('yyyy-MM-ddTHH:mm:ss')
+
+    # 用 wscript 拉起 PowerShell，窗口才不会闪。
+    # powershell.exe -WindowStyle Hidden 是进程创建之后才隐藏自身窗口，
+    # 计划任务每次触发都会先闪一个控制台窗口。wscript 以 0（隐藏）方式启动子进程，
+    # 子进程从一开始就没有可见窗口。VBS 内容保持纯 ASCII，并用 ScriptFullName
+    # 推导同目录的 ps1，避免把可能含非 ASCII 的绝对路径写进 ANSI 文件。
+    $vbs = Join-Path $dstDir 'ccguard_dns_selfheal.vbs'
+    $vbsBody = @'
+' CCGuard DNS self-heal launcher: run the PowerShell script with a hidden window.
+' The task calls this file instead of powershell.exe so no console window flashes.
+Option Explicit
+
+Dim fso, shell, dir, script, rc
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+
+dir = fso.GetParentFolderName(WScript.ScriptFullName)
+script = fso.BuildPath(dir, "ccguard_dns_selfheal.ps1")
+
+If Not fso.FileExists(script) Then
+    WScript.Quit 2
+End If
+
+' 0 = hidden window, True = wait for exit so the task records the real result.
+rc = shell.Run("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """ & script & """", 0, True)
+WScript.Quit rc
+'@
+    [System.IO.File]::WriteAllText($vbs, ($vbsBody -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object System.Text.ASCIIEncoding))
+    Write-Host "[OK] 启动器已写入 $vbs" -ForegroundColor Green
 
     # Repetition 只给 Interval、不给 Duration，即为无限重复。
     # 用 New-ScheduledTaskTrigger -RepetitionDuration ([TimeSpan]::MaxValue)
@@ -126,11 +162,12 @@ if ($Install) {
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <ExecutionTimeLimit>PT2M</ExecutionTimeLimit>
     <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$dst"</Arguments>
+      <Command>wscript.exe</Command>
+      <Arguments>"$vbs"</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -140,6 +177,7 @@ if ($Install) {
 
     Write-Host "[OK] 已注册计划任务：$TaskName" -ForegroundColor Green
     Write-Host "     触发：登录时一次，之后每 5 分钟" -ForegroundColor Gray
+    Write-Host "     启动方式：wscript.exe（隐藏窗口，不闪控制台）" -ForegroundColor Gray
     Write-Host "     脚本：$dst" -ForegroundColor Gray
     Write-Host "     日志：$LogFile" -ForegroundColor Gray
     exit 0

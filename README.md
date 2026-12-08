@@ -344,6 +344,8 @@ selfheal-remove.bat     :: 移除守护
 
 脚本会复制到 `%LOCALAPPDATA%\ccguard\lib\ccguard\`，再注册任务。重复执行幂等。
 
+任务不直接调用 `powershell.exe`，而是调用同目录的 `ccguard_dns_selfheal.vbs`。原因：`-WindowStyle Hidden` 是 PowerShell 在进程创建后才隐藏自身窗口，任务每次触发仍会闪一个控制台窗口；每 5 分钟一次相当扰人。VBS 以隐藏方式拉起子进程，从一开始就没有可见窗口，同时把退出码传回任务。
+
 手工操作：
 
 ```powershell
