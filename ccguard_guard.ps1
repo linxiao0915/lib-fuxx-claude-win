@@ -18,11 +18,18 @@ param(
     [switch]$Status,
 
     # 只处理指定网卡。留空则处理全部物理网卡
-    [string]$InterfaceAlias = ''
+    [string]$InterfaceAlias = '',
+
+    # 打开交互式防护菜单
+    [switch]$Menu,
+
+    # 菜单提升后的关闭操作只恢复本工具已有的备份
+    [switch]$RequireSnapshot
 )
 
 $ErrorActionPreference = 'Stop'
 
+$GuardScriptPath = $PSCommandPath
 $StateFile = Join-Path $env:LOCALAPPDATA 'ccguard\guard-state.json'
 $SelfhealScript = Join-Path $env:LOCALAPPDATA 'ccguard\lib\ccguard\ccguard_dns_selfheal.ps1'
 $TaskName = 'CCGuard DNS Self-Heal'
@@ -240,7 +247,7 @@ function Show-Status {
     }
 
     Write-Host ''
-    Write-Host '  启用：guard-on.bat    关闭：guard-off.bat' -ForegroundColor Gray
+    Write-Host '  开关菜单：guard.bat' -ForegroundColor Gray
     Write-Host ''
 }
 
@@ -364,7 +371,7 @@ function Enable-Guard {
     }
 
     Write-Host ''
-    Write-Host '[完成] 防泄漏已启用。关闭用 guard-off.bat' -ForegroundColor Green
+    Write-Host '[完成] 防泄漏已启用。可在 guard.bat 菜单中关闭。' -ForegroundColor Green
     return 0
 }
 
@@ -403,8 +410,69 @@ function Disable-Guard {
     return 0
 }
 
-if ($On -or $Off) {
-    if (-not (Test-IsAdmin)) { Write-Host '[错误] 更改防护状态需要管理员权限' -ForegroundColor Red; exit 4 }
+function Invoke-ElevatedGuardChange {
+    param([ValidateSet('On', 'Off')][string]$Action, [switch]$RequireSnapshot)
+
+    $shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $scriptPath = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($GuardScriptPath)
+    $alias = [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($InterfaceAlias)
+    $options = if ($RequireSnapshot) { "-$Action -RequireSnapshot" } else { "-$Action" }
+
+    # 编码后的 PowerShell 命令不会经过 cmd 的引号解析。
+    $command = @(
+        '$code = 1'
+        'try {'
+        "    if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne '$sid') {"
+        "        throw '防护备份按用户保存，请使用当前账户批准管理员权限。'"
+        '    }'
+        "    & '$scriptPath' $options -InterfaceAlias '$alias'"
+        '    $code = $LASTEXITCODE'
+        '}'
+        'catch { Write-Host $_.Exception.Message -ForegroundColor Red }'
+        'Write-Host ""'
+        '$null = Read-Host "按回车返回开关菜单"'
+        'exit $code'
+    ) -join [Environment]::NewLine
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+
+    Write-Host '[权限] 请在 Windows 提示中批准管理员权限。'
+    try {
+        $process = Start-Process -FilePath $shell -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList $arguments
+        if ($process.ExitCode -ne 0) {
+            Write-Host ("[失败] 操作返回 {0}，原因见管理员窗口。" -f $process.ExitCode) -ForegroundColor Red
+        }
+        return $process.ExitCode
+    }
+    catch {
+        $reason = $_.Exception
+        while ($reason -and $reason -isnot [System.ComponentModel.Win32Exception]) { $reason = $reason.InnerException }
+        if ($reason -and $reason.NativeErrorCode -eq 1223) {
+            Write-Host '[取消] 已取消管理员权限请求，未更改防护设置。' -ForegroundColor Yellow
+            return 1223
+        }
+        Write-Host ("[失败] 无法取得管理员权限：{0}" -f $_.Exception.Message) -ForegroundColor Red
+        return 1
+    }
+}
+
+function Invoke-GuardChange {
+    param([ValidateSet('On', 'Off')][string]$Action, [switch]$RequestElevation, [switch]$RequireSnapshot)
+
+    $noSnapshotMessage = '[提示] 当前没有可恢复的防护备份，未更改网卡设置。'
+    if (-not (Test-IsAdmin)) {
+        if ($RequestElevation) {
+            if ($RequireSnapshot -and -not (Test-Path -LiteralPath $StateFile)) {
+                Write-Host $noSnapshotMessage -ForegroundColor Yellow
+                return 0
+            }
+            return (Invoke-ElevatedGuardChange -Action $Action -RequireSnapshot:$RequireSnapshot)
+        }
+        Write-Host '[错误] 更改防护状态需要管理员权限' -ForegroundColor Red
+        return 4
+    }
+
     $mutex = $null
     $locked = $false
     try {
@@ -413,7 +481,11 @@ if ($On -or $Off) {
         try { $locked = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
         if (-not $locked) { throw '已有防护操作运行中，请稍后重试' }
 
-        $code = if ($On) { Enable-Guard } else { Disable-Guard }
+        if ($RequireSnapshot -and -not (Test-Path -LiteralPath $StateFile)) {
+            Write-Host $noSnapshotMessage -ForegroundColor Yellow
+            return 0
+        }
+        $code = if ($Action -eq 'On') { Enable-Guard } else { Disable-Guard }
     }
     catch {
         Write-Host ("[失败] {0}" -f $_.Exception.Message) -ForegroundColor Red
@@ -423,8 +495,37 @@ if ($On -or $Off) {
         if ($locked) { $mutex.ReleaseMutex() }
         if ($mutex) { $mutex.Dispose() }
     }
-    exit $code
+    return $code
 }
+
+function Show-GuardMenu {
+    while ($true) {
+        Write-Host ''
+        Write-Host '=== CCGuard Windows 防泄漏开关 ===' -ForegroundColor Cyan
+        Write-Host '  1  开启防护'
+        Write-Host '  2  关闭防护'
+        Write-Host '  3  查看状态'
+        Write-Host '  0  退出'
+        $choice = Read-Host '请选择 [1/2/3/0]'
+        if ($null -eq $choice) { return 0 }
+        try {
+            switch ($choice.Trim()) {
+                '1' { $null = Invoke-GuardChange -Action On -RequestElevation }
+                '2' { $null = Invoke-GuardChange -Action Off -RequestElevation -RequireSnapshot }
+                '3' { Show-Status }
+                '0' { return 0 }
+                default { Write-Host '请输入 1、2、3 或 0。' -ForegroundColor Yellow }
+            }
+        }
+        catch {
+            Write-Host ("[失败] {0}" -f $_.Exception.Message) -ForegroundColor Red
+        }
+    }
+}
+
+if ($On) { exit (Invoke-GuardChange -Action On) }
+if ($Off) { exit (Invoke-GuardChange -Action Off -RequireSnapshot:$RequireSnapshot) }
+if ($Menu) { exit (Show-GuardMenu) }
 
 Show-Status
 exit 0

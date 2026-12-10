@@ -70,6 +70,23 @@ function Resolve-DnsName {
     [CmdletBinding()] param([string]$Name, [string]$Type)
     if ($script:failLookup) { throw 'Simulated lookup failure' }
 }
+function Test-IsAdmin { $script:isAdmin }
+function Show-Status { $script:statusCalls++ }
+function Read-Host {
+    param([string]$Prompt)
+    $script:menuChoices.Dequeue()
+}
+function Start-Process {
+    [CmdletBinding()]
+    param([string]$FilePath, [string]$Verb, [switch]$Wait, [switch]$PassThru, [string[]]$ArgumentList)
+    Assert-Equal $Verb 'RunAs' 'Elevated action uses UAC'
+    Assert-Equal $Wait.IsPresent $true 'Wait for the elevated window to return'
+    Assert-Equal $PassThru.IsPresent $true 'Capture the elevated exit code'
+    Assert-Equal $ArgumentList[-2] '-EncodedCommand' 'Elevation avoids shell argument quoting'
+    $script:elevatedCommands.Add([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1])))
+    if ($script:elevationError) { throw $script:elevationError }
+    [pscustomobject]@{ ExitCode = $script:elevatedExitCode }
+}
 
 $testDir = Join-Path ([System.IO.Path]::GetTempPath()) ('ccguard-test-' + [guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $testDir | Out-Null
@@ -162,6 +179,56 @@ try {
         Assert-Equal (Get-Content -LiteralPath $StateFile -Encoding UTF8) $invalid "$operation preserves the invalid backup"
         Assert-Equal $ethernet.NameServer '10.0.0.53,10.0.0.54' "$operation leaves DNS on invalid backup"
     }
+
+    [System.IO.File]::Delete($StateFile)
+    $script:isAdmin = $false
+    $script:statusCalls = 0
+    $script:menuChoices = [System.Collections.Queue]::new()
+    $script:elevatedCommands = [System.Collections.Generic.List[string]]::new()
+    $script:elevatedExitCode = 0
+    $script:elevationError = $null
+    Assert-Equal (Invoke-GuardChange -Action On) 4 'Direct non-admin action retains its existing exit status'
+    foreach ($choice in 'invalid', '3', '2', '0') { $script:menuChoices.Enqueue($choice) }
+    Assert-Equal (Show-GuardMenu) 0 'Menu survives invalid input and exits on zero'
+    Assert-Equal $script:statusCalls 1 'Show status uses the existing read-only function'
+    Assert-Equal $script:elevatedCommands.Count 0 'Invalid choice, status, and shutdown without a backup require no elevation'
+
+    $script:isAdmin = $true
+    Assert-Equal (Invoke-GuardChange -Action Off -RequireSnapshot) 0 'Elevated menu action checks for backup inside the lock'
+    Assert-Equal $ethernet.NameServer '10.0.0.53,10.0.0.54' 'Closing without a backup leaves DNS unchanged'
+    $script:isAdmin = $false
+    Write-GuardSnapshot -Snapshot $first
+    $GuardScriptPath = Join-Path $testDir "guard % ! O'Brien $([char]0x2019)$([char]0x7F51).ps1"
+    $InterfaceAlias = "Office % Wi-Fi! O'Brien $([char]0x2019)$([char]0x7F51)"
+    foreach ($choice in '1', '2', '0') { $script:menuChoices.Enqueue($choice) }
+    Assert-Equal (Show-GuardMenu) 0 'Enable and disable return to the menu'
+    Assert-Equal $script:elevatedCommands.Count 2 'Both network-changing choices elevate once'
+
+    for ($i = 0; $i -lt 2; $i++) {
+        $child = [System.Management.Automation.Language.Parser]::ParseInput(
+            $script:elevatedCommands[$i], [ref]$tokens, [ref]$parseErrors)
+        Assert-Equal $parseErrors.Count 0 'Elevated script parses after encoding'
+        $call = $child.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                $node.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand
+        }, $true)
+        Assert-Equal $call.CommandElements[0].Value $GuardScriptPath 'Script path is forwarded intact'
+        Assert-Equal $call.CommandElements[-1].Value $InterfaceAlias 'Adapter alias is forwarded intact'
+        $expectedAction = if ($i -eq 0) { 'On' } else { 'Off' }
+        Assert-Equal $call.CommandElements[1].ParameterName $expectedAction 'Requested action is forwarded'
+        if ($i -eq 1) {
+            Assert-Equal $call.CommandElements[2].ParameterName 'RequireSnapshot' 'Elevated menu off retains no-backup guard'
+        }
+    }
+
+    $script:elevationError = [System.ComponentModel.Win32Exception]::new(1223)
+    Assert-Equal (Invoke-GuardChange -Action On -RequestElevation) 1223 'UAC cancel is distinct from failure'
+    $script:elevationError = [System.InvalidOperationException]::new('Simulated UAC failure')
+    Assert-Equal (Invoke-GuardChange -Action On -RequestElevation) 1 'Other elevation errors are reported'
+    $script:elevationError = $null
+    $script:elevatedExitCode = 6
+    Assert-Equal (Invoke-GuardChange -Action On -RequestElevation) 6 'Failure in the elevated operation reaches the menu'
 }
 finally {
     # 删除当前测试生成的快照和目录。

@@ -46,7 +46,9 @@ Claude 的服务可用性和网络出口地域有关。而当出口不符合要�
 
 ## 快速开始（Windows）
 
-需要 **Windows 10/11 + Python 3.9 或以上**。不需要管理员权限，不调用任何 macOS 工具或路径。
+**日常开关防泄漏，双击仓库里的 [`guard.bat`](guard.bat)**。按 `1` 开启、`2` 关闭、`3` 查看状态；开启前先连接 FlClash 并打开 TUN。详情见[一键开关](#一键开关)。
+
+安装 Claude 启动前检查工具需要 **Windows 10/11 + Python 3.9 或以上**，安装无需管理员权限。
 
 ```bat
 git clone https://github.com/linxiao0915/lib-fuxx-claude-win.git
@@ -287,18 +289,12 @@ dns:
 | DNS 接管 + 禁用 IPv6 | 长期挂 FlClash 的 TUN，需要堵住 DNS、UDP、IPv6 三条泄漏路径 | 日常上网；FlClash 偶尔开；经常换 WiFi 或插网线 |
 | DNS 自愈守护 | 已接管 DNS，担心脚本被强杀、断电后把自己关在断网状态 | 没接管 DNS，或长期关着 FlClash |
 
-判断成本很低，先跑一次只读的状态查询：
-
-```bat
-guard-status.bat
-```
-
-它会告诉你 TUN 是否就绪、网卡 DNS 有没有被接管、IPv6 状态、守护是否在跑。看完再决定要不要 `guard-on.bat`。
+双击 `guard.bat`，按 `3` 查看 TUN、网卡 DNS、IPv6 和守护状态。看完可在同一个菜单按 `1` 开启。
 
 **不建议长期开着的两种情况**：
 
 - FlClash 十天半月才开一次。接管期间 FlClash 一停就断网，靠自愈守护兜底也只是缩短断网时间，不如不开。
-- 经常换网络。换 WiFi 或插网线后 DHCP 会重新下发，需要重跑 `guard-on.bat` 才能覆盖新网卡，忘了就会漏。
+- 经常换网络。换 WiFi 或插网线后 DHCP 会重新下发，可在菜单重新开启以覆盖新网卡。
 
 需要长期稳定挂代理、且机器位置固定时，开着最省心。
 
@@ -306,24 +302,29 @@ guard-status.bat
 
 ## 一键开关
 
-```bat
-guard-status.bat      :: 只读查看，不需要管理员
-guard-on.bat          :: 启用：接管 DNS + 禁用 IPv6 + 安装自愈守护
-guard-off.bat         :: 关闭：全部还原到启用前的状态
-```
+双击 [`guard.bat`](guard.bat)，输入数字并按回车。
 
-三个入口都需要 `ccguard_guard.ps1` 在同目录。`guard-on.bat` 和 `guard-off.bat` 要右键「以管理员身份运行」。
+| 按键 | 操作 |
+| --- | --- |
+| `1` | 开启防泄漏 |
+| `2` | 关闭防泄漏 |
+| `3` | 查看状态 |
+| `0` | 退出菜单 |
 
-`guard-on.bat` 做四件事：
+开启和关闭会在需要时弹出 Windows 管理员授权。查看状态无需管理员。`guard.bat` 与 `ccguard_guard.ps1` 放在同一个目录即可使用。
+
+开启防护时执行以下步骤。
 
 1. 检查 TUN 是否就绪。没连上直接拒绝，**不改任何配置**，返回码 `3`
 2. 按网卡 GUID 将首次启用前的 DNS 和 IPv6 状态写入 `%LOCALAPPDATA%\ccguard\guard-state.json`。重复启用只补录尚未备份的网卡
 3. 网卡 DNS 指向 TUN 的内核地址，禁用这些网卡的 IPv6 协议绑定
 4. 验证域名解析，再检查自愈守护任务。启用失败时回滚本次改动，保留此前启用的防护
 
-`guard-off.bat` 按备份恢复网卡的 DNS 和 IPv6 状态，再移除守护任务和启动器。恢复失败时保留备份供重试。没有备份时仍可按「交回 DHCP + 启用 IPv6」处理。
+关闭防护时按备份恢复网卡的 DNS 和 IPv6 状态，再移除守护任务和启动器。恢复失败时保留备份供重试。菜单选择关闭时，如果没有备份，会提示并保持网卡设置。
 
-返回码：
+自动化可从管理员终端调用 `guard.bat -On` 或 `guard.bat -Off`，也可用 `guard.bat -Status` 只读查询。显式使用 `-Off` 且没有备份时，会按「交回 DHCP + 启用 IPv6」恢复。旧版 `guard-on.bat`、`guard-off.bat` 和 `guard-status.bat` 仍可供已有快捷方式调用。
+
+直接调用的返回码如下。
 
 | 码 | 含义 |
 | --- | --- |
@@ -335,7 +336,7 @@ guard-off.bat         :: 关闭：全部还原到启用前的状态
 | 5 | 启用失败，本次改动已回滚 |
 | 6 | 防护操作未完成，查看具体错误后重试 |
 
-`guard-on.bat` 只处理当时检测到的物理网卡。更换网络后可重新启用，给新网卡补上备份和防护。关闭防护时如果备份里的网卡暂未接入，重新接入后可重试恢复。
+开启只处理当时检测到的物理网卡。更换网络后可重新开启，给新网卡补上备份和防护。关闭防护时如果备份里的网卡暂未接入，重新接入后可重试恢复。
 
 `ccguard_guard.ps1` 和 `flclash_dns_guard.ps1` 操作同一组网卡设置，**不要同时用**。前者管「手动长期开关」，后者管「随 FlClash 启停自动切换」。
 
@@ -505,10 +506,9 @@ flclash_dns_guard.ps1  DNS 切换与恢复逻辑
 ccguard_dns_selfheal.ps1  DNS 自愈守护（巡检 + 部署/卸载）
 selfheal-setup.bat  部署自愈守护（Windows，需管理员）
 selfheal-remove.bat 移除自愈守护
-ccguard_guard.ps1   防泄漏总开关（DNS 接管 + IPv6 + 守护，一键启停）
-guard-on.bat        一键启用（Windows，需管理员）
-guard-off.bat       一键关闭（Windows，需管理员）
-guard-status.bat    只读状态查询
+guard.bat           Windows 防泄漏菜单，开启、关闭、查看状态
+ccguard_guard.ps1   防泄漏逻辑（DNS 接管、IPv6 与守护）
+guard-on/off/status.bat  兼容旧快捷方式
 tests/              单元测试
 docs/               附加说明（出口防泄漏配置）
 ```
