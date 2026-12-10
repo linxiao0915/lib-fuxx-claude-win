@@ -14,6 +14,7 @@ import sys
 import threading
 import unittest
 import urllib.error
+from dataclasses import replace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -731,7 +732,7 @@ class DNSTests(OfflineCase):
 
 class DNSResolverSamplingTests(OfflineCase):
     def probe(self, snapshots=None, countries=None, mismatched_session=False,
-              used_proxy=False, ipinfo_countries=None, retries=0, sample_count=None):
+              used_proxy=False, ipinfo_countries=None, retries=0, sample_count=None, expected_country="US"):
         snapshots = snapshots if snapshots is not None else [{EXIT.ip: i + 1} for i in range(4)]
         requested = len(snapshots) if sample_count is None else sample_count
         countries = countries or {}
@@ -775,7 +776,9 @@ class DNSResolverSamplingTests(OfflineCase):
 
         with patch.object(net, "fetch_url_with_family", side_effect=fetch), \
              patch.object(net.time, "sleep"):
-            report = net.probe_dns_resolvers(timeout=3.0, sample_count=requested, retries=retries)
+            report = net.probe_dns_resolvers(
+                timeout=3.0, sample_count=requested, retries=retries, expected_country=expected_country,
+            )
         return report, calls, metadata_calls
 
     def test_unique_labels_share_one_40_character_session(self):
@@ -837,11 +840,17 @@ class DNSResolverSamplingTests(OfflineCase):
         self.assertIn("ipinfo.io", by_ip["172.64.216.40"].source)
 
     def test_trusted_anycast_minority_drift_passes_but_untrusted_other_warns(self):
-        # 2 个 US + 1 个 Cloudflare AS13335 加拿大节点 -> PASS
         snap = [{"104.22.194.41": 2, "172.64.216.40": 3, "172.70.1.1": 1}]
-        report, _, _ = self.probe(snap, countries={"172.70.1.1": "CA"})
-        self.assertEqual(report.status, net.PASS)
-        self.assertIn("Anycast", report.summary)
+        for target in ("US", "JP"):
+            with self.subTest(target=target):
+                countries = {"104.22.194.41": target, "172.64.216.40": target, "172.70.1.1": "CA"}
+                report, _, _ = self.probe(snap, countries=countries, expected_country=target)
+                self.assertEqual(report.status, net.PASS)
+                self.assertIn(f"CA/{target} (Anycast)", report.summary)
+
+                countries["172.70.1.1"] = "HK"
+                report, _, _ = self.probe(snap, countries=countries, expected_country=target)
+                self.assertEqual(report.status, net.FAIL)
 
         # 但若非可信 Anycast ASN（例如普通 ISP AS99999 在 SG）-> 依然 WARN
         untrusted_meta = {"ip": "9.9.9.9", "country_code": "SG", "isp_name": "Local ISP", "as_number": 99999}
@@ -974,6 +983,13 @@ class DNSResolverSamplingTests(OfflineCase):
 
 
 class CliTests(OfflineCase):
+    def setUp(self):
+        super().setUp()
+        env_patch = patch.dict(net.os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        net.os.environ.pop("CCGUARD_EXPECT_COUNTRY", None)
+
     def run_cli(self, statuses, json_output):
         output = io.StringIO()
         argv = ["net_check.py"] + (["--json"] if json_output else [])
@@ -1005,9 +1021,66 @@ class CliTests(OfflineCase):
                 self.assertEqual(data["schema_version"], net.SCHEMA_VERSION)
                 self.assertIn("claude_routing", data)
                 self.assertEqual(data["region_policy"], net.REGION_POLICY)
+                self.assertEqual(data["expected_country"], "US")
                 self.assertIn(net.STATUS_LABELS[expected], table)
                 self.assertEqual(sum(line.startswith(("[1]", "[2]", "[3]", "[4]", "[5]"))
                                      for line in table.splitlines()), 5)
+
+    def run_region_check(self, options, observed_country):
+        exit_v4 = replace(EXIT, country=observed_country)
+        exit_v6 = replace(V6_EXIT, country=observed_country)
+        stun_result = net.StunProbeResult(
+            server="fixture", transport="udp", candidates=[candidate(exit_v4.ip)], responses=1,
+        )
+
+        def fetch(url, **kwargs):
+            parsed = urlsplit(url)
+            if parsed.path == "/dnsdetection/":
+                session = parsed.hostname.split(".")[0][:40]
+                return 200, json.dumps({"session": session, "ip": {exit_v4.ip: 1}}), 1.0, False
+            if parsed.path == "/cdn-cgi/trace":
+                trace = f"ip={exit_v4.ip}\nloc={observed_country}\ncolo=FIX\nwarp=off\n"
+                return 200, trace, 1.0, False
+            raise AssertionError(f"unexpected URL: {url}")
+
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["net_check.py", "--dns-samples", "1", *options]), \
+             contextlib.redirect_stdout(output), \
+             patch.object(net, "fetch_url_with_family", side_effect=fetch), \
+             patch.object(net, "detect_exit_ip", side_effect=[exit_v4, exit_v6]), \
+             patch.object(net, "query_single_stun", return_value=stun_result), \
+             patch.object(net, "query_tcp_stun", return_value=net.StunProbeResult(server="fixture", transport="tcp")), \
+             patch.object(net, "has_local_ipv6_route", return_value=True), \
+             patch.object(net, "probe_tunnel_v6_endpoint", return_value=exit_v6), \
+             patch.object(net, "lookup_ip_attribution", return_value=net.IPAttribution(
+                 ip=exit_v4.ip, country=observed_country,
+             )), \
+             patch.object(net, "test_single_doh_endpoint", side_effect=lambda provider, name, url, *_:
+                          net.DoHEndpointResult(provider, name, url)):
+            return net.main(), output.getvalue()
+
+    def test_region_policy_reaches_all_checks_and_outputs(self):
+        check_names = ("exit_ip_check", "claude_routing", "webrtc_leak", "ipv6_exposure", "dns_leak_approx")
+        for env_value, options, observed_country, target, status, code in (
+            (" sg ", [], "SG", "SG", net.PASS, 0),
+            ("ZZ", ["--expect-country", " jp "], "JP", "JP", net.PASS, 0),
+            ("JP", [], "SG", "JP", net.WARN, 2),
+            ("SG", [], "HK", "SG", net.FAIL, 1),
+        ):
+            with self.subTest(env_value=env_value, options=options, observed_country=observed_country), \
+                 patch.dict(net.os.environ, {"CCGUARD_EXPECT_COUNTRY": env_value}):
+                table_code, table = self.run_region_check(options, observed_country)
+                json_code, raw = self.run_region_check(["--json", *options], observed_country)
+                report = json.loads(raw)
+                self.assertEqual((table_code, json_code), (code, code))
+                self.assertIn(f"规则: {target} 正常", table)
+                self.assertTrue(report["region_policy"].startswith(f"{target} 正常"))
+                self.assertEqual(report["expected_country"], target)
+                self.assertEqual(report["dns_leak_approx"]["resolver_detection"]["policy"], report["region_policy"])
+                self.assertEqual([report[name]["status"] for name in check_names], [status] * len(check_names))
+                if status == net.PASS:
+                    self.assertIn(f"{target}/FIX", report["claude_routing"]["summary"])
+                    self.assertIn(f"DNS / {target}", report["dns_leak_approx"]["summary"])
 
     def test_aggregate_fails_closed_on_unknown_status(self):
         self.assertEqual(net.aggregate_status([net.PASS, "unexpected"]), net.WARN)
@@ -1039,7 +1112,7 @@ class CliTests(OfflineCase):
         info = net.ExitInfo(success=True, ip=EXIT.ip, country="")
         self.assertEqual(net.evaluate_exit_country(info).status, net.WARN)
 
-    def test_main_exit_uses_fixed_geography_policy(self):
+    def test_main_exit_uses_default_geography_policy(self):
         for country, expected in (("US", net.PASS), ("us", net.PASS), ("CN", net.FAIL),
                                   (" hk ", net.FAIL), ("DE", net.WARN), ("SG", net.WARN),
                                   ("MO", net.WARN), ("TW", net.WARN)):
@@ -1047,14 +1120,29 @@ class CliTests(OfflineCase):
                 info = net.ExitInfo(success=True, ip=EXIT.ip, country=country)
                 self.assertEqual(net.evaluate_exit_country(info).status, expected)
 
-    def test_conflicting_legacy_options_are_rejected_before_network(self):
-        for options in (["--expect-country", "SG"], ["--expect-country", "HK"], ["--require-no-ipv6"]):
-            with self.subTest(options=options), patch.object(sys, "argv", ["net_check.py"] + options), \
-                 contextlib.redirect_stderr(io.StringIO()), patch.object(net, "detect_exit_ip") as detect, \
-                 self.assertRaises(SystemExit) as raised:
-                net.main()
-            self.assertEqual(raised.exception.code, 2)
-            detect.assert_not_called()
+    def test_invalid_region_is_rejected_before_network(self):
+        cases = [(value, []) for value in ("", "ZZ", "CN")]
+        cases += [("JP", ["--expect-country", value]) for value in (" HK ", "JP/SG", "JPN")]
+        cases.append(("JP", ["--expect-country"]))
+        for env_value, options in cases:
+            with self.subTest(env_value=env_value, options=options), \
+                 patch.dict(net.os.environ, {"CCGUARD_EXPECT_COUNTRY": env_value}), \
+                 patch.object(sys, "argv", ["net_check.py", "--json", *options]), \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                 contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                 patch.object(net, "detect_exit_ip") as detect:
+                self.assertEqual(net.main(), 64)
+                self.assertIn("--expect-country", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                detect.assert_not_called()
+
+    def test_obsolete_ipv6_flag_is_rejected_before_network(self):
+        with patch.object(sys, "argv", ["net_check.py", "--require-no-ipv6"]), \
+             contextlib.redirect_stderr(io.StringIO()), patch.object(net, "detect_exit_ip") as detect, \
+             self.assertRaises(SystemExit) as raised:
+            net.main()
+        self.assertEqual(raised.exception.code, 2)
+        detect.assert_not_called()
 
     def test_fake_exit_is_rejected(self):
         for ip in ("198.18.0.2", "224.0.0.1", "ff02::1"):

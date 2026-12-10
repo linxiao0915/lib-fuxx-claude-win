@@ -6,7 +6,7 @@
 
 输出风格：极简 5 行对齐看板，逐步实时输出，异常项自动展开详情。
 三态：PASS / FAIL / WARN；返回码：0 / 1 / 2（报错优先于警告）。
-统一地域规则：US 正常，CN/HK 报错，其他地区或证据不足警告。
+默认预期地区为 US，可配置为其他地区代码。CN/HK 报错，其他地区或证据不足警告。
 """
 
 from __future__ import annotations
@@ -132,7 +132,10 @@ STATUS_LABELS = {PASS: "✅ 正常", FAIL: "❌ 报错", WARN: "⚠️ 警告"}
 EXIT_CODES = {PASS: 0, FAIL: 1, WARN: 2}
 NORMAL_COUNTRY = "US"
 BLOCKED_COUNTRIES = frozenset({"CN", "HK"})
-REGION_POLICY = "US 正常；CN/HK 报错；其他地区、归属未知或分流异常警告"
+REGION_POLICY_TEMPLATE = "{country} 正常；CN/HK 报错；其他地区、归属未知或分流异常警告"
+REGION_POLICY = REGION_POLICY_TEMPLATE.format(country=NORMAL_COUNTRY)
+EXPECT_COUNTRY_ENV = "CCGUARD_EXPECT_COUNTRY"
+REGION_CONFIG_ERROR = 64
 DNS_DEFAULT_SAMPLES = 4
 DEFAULT_TIMEOUT = 7.0
 DEFAULT_RETRIES = 2
@@ -656,12 +659,12 @@ def normalize_country(value: Any) -> str:
     return country if len(country) == 2 and country.isascii() and country.isalpha() else ""
 
 
-def country_status(country: Any) -> str:
+def country_status(country: Any, expected_country: str = NORMAL_COUNTRY) -> str:
     """所有出口、候选与解析器共用此规则；无效国家代码也只能警告。"""
     country = normalize_country(country)
     if country in BLOCKED_COUNTRIES:
         return FAIL
-    if country == NORMAL_COUNTRY:
+    if country == expected_country and country in COUNTRY_CODES:
         return PASS
     return WARN
 
@@ -953,6 +956,8 @@ def check_claude_routing(
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
+    *,
+    expected_country: str = NORMAL_COUNTRY,
 ) -> ClaudeRouteReport:
     """
     对标 cleanip.io/claude 与 ip.net.coffee/claude：
@@ -981,7 +986,7 @@ def check_claude_routing(
     warp_active = False
 
     for label, info in (("claude.ai", web), ("api.anthropic.com", api)):
-        res = evaluate_exit_country(info)
+        res = evaluate_exit_country(info, expected_country=expected_country)
         statuses.append(res.status)
         if res.status != PASS:
             detail = f"{label}: {res.summary}"
@@ -1026,11 +1031,11 @@ def check_claude_routing(
     status = aggregate_status(statuses)
     if status == PASS:
         colos = "/".join(dict.fromkeys(ep.colo for ep in (web, api) if ep.colo))
-        loc_text = f"{NORMAL_COUNTRY}/{colos}" if colos else NORMAL_COUNTRY
+        loc_text = f"{expected_country}/{colos}" if colos else expected_country
         summary = f"claude.ai & api 一致 ({loc_text}) | WARP 关"
     elif status == FAIL:
         bad_locs = "/".join(
-            sorted({ep.country for ep in (web, api) if ep.success and country_status(ep.country) == FAIL})
+            sorted({ep.country for ep in (web, api) if ep.success and country_status(ep.country, expected_country) == FAIL})
         )
         summary = f"Claude 链路命中禁区 ({bad_locs or 'CN/HK'})"
     else:
@@ -1339,11 +1344,13 @@ def check_webrtc_leak(
     extra_candidates: Optional[List[str]] = None,
     timeout: float = DEFAULT_TIMEOUT,
     retries: int = DEFAULT_RETRIES,
+    *,
+    expected_country: str = NORMAL_COUNTRY,
 ) -> WebRTCReport:
     """
     核验 UDP STUN（含国外、直连 IP 与国内 STUN 防漏探测）、TCP STUN 及外部 ICE 样本：
     - 任何观测到的公网候选命中 CN/HK 立即报错 (FAIL)
-    - 只要获得公网候选且全部属于 US（无论 UDP 有回包，还是 UDP 全阻断但 TCP STUN 确认为 US），判为正常 (PASS)
+    - 获得的公网候选均属于预期地区时判为正常 (PASS)，UDP 与 TCP 样本均可作为证据
     - 不再要求全部 UDP STUN 100% 满回包，消除链式住宅代理（禁 UDP）和禁 QUIC 规则的误报
     """
     udp_targets = [(host, port, f"{host}:{port}") for host, port in STUN_SERVERS]
@@ -1441,7 +1448,7 @@ def check_webrtc_leak(
     statuses, errors, warnings = [], [], []
     for ip, candidates in sorted(public_items.items()):
         attribution = attributions[ip]
-        state = country_status(attribution.country)
+        state = country_status(attribution.country, expected_country)
         if attribution.error:
             state = WARN
         statuses.append(state)
@@ -1533,6 +1540,8 @@ def check_ipv6_exposure(
     proxy_url: Optional[str] = None,
     timeout: float = 3.5,
     retries: int = DEFAULT_RETRIES,
+    *,
+    expected_country: str = NORMAL_COUNTRY,
 ) -> Tuple[ExitInfo, IPv6Report]:
     """分别检查本机与默认/代理 IPv6 的地域；连通本身不判为错误。"""
     route_available = has_local_ipv6_route()
@@ -1549,7 +1558,7 @@ def check_ipv6_exposure(
         if label == "本机" and route_available is False and not info.success:
             descriptions.append("本机无路由")
             continue
-        result = evaluate_exit_country(info)
+        result = evaluate_exit_country(info, expected_country=expected_country)
         if info.success and classify_address(info.ip) != ("PUBLIC", 6):
             result = CheckResult(WARN, "未返回有效公网 IPv6", [info.ip])
         statuses.append(result.status)
@@ -1786,18 +1795,23 @@ def probe_dns_resolvers(
     timeout: float = DEFAULT_TIMEOUT,
     sample_count: int = DNS_DEFAULT_SAMPLES,
     retries: int = DEFAULT_RETRIES,
+    *,
+    expected_country: str = NORMAL_COUNTRY,
 ) -> DNSResolverReport:
     """
     经本机系统解析器和当前 TUN 并发访问随机域名；不使用显式/系统 HTTP 代理。
     优化点：
     1. 并发执行采样（上限 4 线程），总耗时从 ~14s 压缩至 ~3s
     2. 放宽跨洋随机子域名冷启动超时窗口（默认至少 8.5s），并在有效轮次不足时自动发起会话级补偿重试
-    3. 归属查询限流并发并具备 ipinfo 兜底，兼容 Cloudflare/Google Anycast 邻近非禁区节点漂移
+    3. 归属查询限流并发并具备 ipinfo 兜底，兼容可信 Anycast 解析器的跨地区节点漂移
     """
     if not 1 <= sample_count <= 20:
         raise ValueError("DNS 采样次数必须在 1 到 20 之间")
     session = secrets.token_hex(20)
-    report = DNSResolverReport(session=session, requested_samples=sample_count)
+    report = DNSResolverReport(
+        session=session, requested_samples=sample_count,
+        policy=REGION_POLICY_TEMPLATE.format(country=expected_country),
+    )
     sample_timeout = max(timeout, 8.5) if timeout >= 5.0 else timeout
     min_required = 1 if sample_count == 1 else max(2, (sample_count + 1) // 2)
 
@@ -1891,22 +1905,22 @@ def probe_dns_resolvers(
                 except Exception as exc:
                     report.resolvers.append(DNSResolver(ip=ip, query_count=observations[ip], error=str(exc)))
 
-    blocked = [item for item in report.resolvers if country_status(item.country) == FAIL]
+    blocked = [item for item in report.resolvers if country_status(item.country, expected_country) == FAIL]
     unknown = [item for item in report.resolvers if item.error or item.country not in COUNTRY_CODES]
-    us_resolvers = [item for item in report.resolvers if item.country == NORMAL_COUNTRY and not item.error]
+    matching = [item for item in report.resolvers
+                if country_status(item.country, expected_country) == PASS and not item.error]
     other = [item for item in report.resolvers
-             if item.country in COUNTRY_CODES and country_status(item.country) == WARN and not item.error]
+             if item.country in COUNTRY_CODES and country_status(item.country, expected_country) == WARN
+             and not item.error]
 
-    # 若主解析器为 US，仅少量 Cloudflare/Google 等可信 Anycast 公共递归节点漂移至邻近非禁区（如 CA/DE），不视为异常泄漏
+    # 非预期且非禁区的解析器属于可信 Anycast，数量不超过预期地区解析器时允许通过。
     anycast_drift_only = (
         bool(other)
-        and bool(us_resolvers)
-        and len(us_resolvers) >= len(other)
+        and len(matching) >= len(other)
         and all(item.asn in TRUSTED_ANYCAST_DNS_ASNS for item in other)
     )
     untrusted_other = [] if anycast_drift_only else other
 
-    min_required = 1 if sample_count == 1 else max(2, (sample_count + 1) // 2)
     enough_samples = report.successful_samples >= min_required and not integrity_failed
 
     sample_errors = [f"第 {index + 1} 轮: {sample.error}"
@@ -1916,7 +1930,7 @@ def probe_dns_resolvers(
         report.status = FAIL
         report.summary = f"检出 CN/HK DNS（{len(blocked)} 个）"
         report.reasons = [f"{item.ip} [{item.country}] {item.org}".rstrip() for item in blocked]
-        report.reasons.extend(f"{item.ip} [{item.country}]：非 US、CN/HK 地区" for item in other)
+        report.reasons.extend(f"{item.ip} [{item.country}]：预期 {expected_country}" for item in other)
         report.reasons.extend(sample_errors)
         report.reasons.extend(f"{item.ip} 归属未确认: {item.error}" for item in unknown)
     elif not report.resolvers or unknown or untrusted_other or not enough_samples:
@@ -1925,11 +1939,13 @@ def probe_dns_resolvers(
         report.reasons = [f"{item.ip} 归属未确认: {item.error or '缺少国家/地区'}" for item in unknown]
         if not report.resolvers:
             report.reasons.append("未观测到解析器，无法核验地域")
-        report.reasons.extend(f"{item.ip} [{item.country}]：非 US、CN/HK 地区" for item in untrusted_other)
+        report.reasons.extend(f"{item.ip} [{item.country}]：预期 {expected_country}" for item in untrusted_other)
         report.reasons.extend(sample_errors)
     else:
         report.status = PASS
-        region_tag = f"{NORMAL_COUNTRY}为主/Anycast" if anycast_drift_only else NORMAL_COUNTRY
+        region_tag = "/".join(sorted({item.country for item in report.resolvers}))
+        if anycast_drift_only:
+            region_tag += " (Anycast)"
         report.summary = f"{len(report.resolvers)} 个 DNS / {region_tag} | {report.successful_samples}/{sample_count} 轮"
         report.reasons = []
     return report
@@ -1941,6 +1957,8 @@ def check_dns_reachability(
     timeout: float = DEFAULT_TIMEOUT,
     sample_count: int = DNS_DEFAULT_SAMPLES,
     retries: int = DEFAULT_RETRIES,
+    *,
+    expected_country: str = NORMAL_COUNTRY,
 ) -> DNSReport:
     """DNS 使用统一地域规则；DoH 连通性/一致性仅作辅助诊断，不参与地域汇总。"""
     sys_ips, sys_error = [], ""
@@ -1954,10 +1972,13 @@ def check_dns_reachability(
 
     # 先执行 IPLeak 解析器采样，避免与 5 个辅助 DoH 请求同时争抢高延迟链式代理带宽
     try:
-        resolver_detection = probe_dns_resolvers(timeout, sample_count, retries=retries)
+        resolver_detection = probe_dns_resolvers(
+            timeout, sample_count, retries=retries, expected_country=expected_country,
+        )
     except Exception as exc:
         resolver_detection = DNSResolverReport(
             summary="DNS 采样失败", requested_samples=sample_count,
+            policy=REGION_POLICY_TEMPLATE.format(country=expected_country),
             reasons=[f"{type(exc).__name__}: {exc}"],
         )
 
@@ -2073,8 +2094,8 @@ COL_RES = 48
 COL_RULE = 12
 
 
-def print_table_header() -> None:
-    print("规则: " + REGION_POLICY, flush=True)
+def print_table_header(region_policy: str = REGION_POLICY) -> None:
+    print("规则: " + region_policy, flush=True)
     h_idx = pad_right("序号", COL_IDX)
     h_name = pad_right("检测项目", COL_NAME)
     h_stat = pad_right("状态", COL_STAT)
@@ -2130,7 +2151,9 @@ def aggregate_status(statuses: List[str]) -> str:
     return PASS
 
 
-def evaluate_exit_country(info: ExitInfo, warn_datacenter: bool = False) -> CheckResult:
+def evaluate_exit_country(
+    info: ExitInfo, warn_datacenter: bool = False, *, expected_country: str = NORMAL_COUNTRY,
+) -> CheckResult:
     if not info.success or classify_address(info.ip)[0] != "PUBLIC":
         return CheckResult(WARN, "出口获取失败", [info.error or "没有有效公网出口"])
     country = normalize_country(info.country)
@@ -2142,13 +2165,13 @@ def evaluate_exit_country(info: ExitInfo, warn_datacenter: bool = False) -> Chec
         extras.append(f"[{info.ip_type_label}]")
     summary = f"{base} | {' '.join(extras)}" if extras else base
 
-    status = country_status(country)
+    status = country_status(country, expected_country)
     if country not in COUNTRY_CODES:
         return CheckResult(WARN, summary, ["国家/地区归属缺失或无效"])
     if status == FAIL:
         return CheckResult(FAIL, summary, [f"检出 {country} 公网地址"])
     if status == WARN:
-        return CheckResult(WARN, summary, [f"归属 {country}：非 US、CN/HK 地区"])
+        return CheckResult(WARN, summary, [f"归属 {country}，预期 {expected_country}"])
     if info.ip_type == "WARP":
         return CheckResult(WARN, summary, ["检出 Cloudflare WARP/代理出口，访问 Claude 易触发人机验证或风控"])
     if warn_datacenter and info.ip_type == "IDC":
@@ -2184,14 +2207,13 @@ def retry_count(value: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="出口 IP 纯净度 / Claude 专属链路 / STUN 防漏 / IPv6 / DNS 解析器统一检查",
-        epilog=(REGION_POLICY + "。返回码: 0=全部正常, 1=存在报错, 2=存在警告（无报错）。"
+        epilog=("默认规则：" + REGION_POLICY + "。返回码: 0=全部正常, 1=存在报错, 2=存在警告（无报错）, 64=地区配置错误。"
                 "按路由器关闭 IPv6 的设置，本机无路由且未测得 IPv6 出口时正常。"
                 "DNS 使用 IPLeak 并发采样本机解析/TUN 路径；DoH 仅作辅助诊断。"
                 f"JSON schema_version={SCHEMA_VERSION}，状态为 PASS/FAIL/WARN。"),
     )
-    parser.add_argument("--expect-country", type=lambda value: value.strip().upper(),
-                        choices=[NORMAL_COUNTRY], default=NORMAL_COUNTRY,
-                        help="兼容旧命令，仅接受 US；统一使用固定地域规则")
+    parser.add_argument("--expect-country", nargs="?", const="", metavar="CODE",
+                        help=f"预期地区 ISO 两位代码，省略时读 {EXPECT_COUNTRY_ENV}，未设置时默认 US")
     parser.add_argument("--proxy", help="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:7890")
     parser.add_argument("--candidate", action="append", dest="candidates", default=[],
                         help="附加实际 ICE candidate 或公网地址样本；不表示浏览器候选已采集完整")
@@ -2209,6 +2231,16 @@ def main() -> int:
     args = parser.parse_args()
     if args.require_no_ipv6:
         parser.error("--require-no-ipv6 已停用：IPv6 改按地域判定，请移除此参数")
+    configured_country = args.expect_country
+    if configured_country is None:
+        configured_country = os.environ.get(EXPECT_COUNTRY_ENV, NORMAL_COUNTRY)
+    expected_country = normalize_country(configured_country)
+    if expected_country not in COUNTRY_CODES or expected_country in BLOCKED_COUNTRIES:
+        parser.print_usage(sys.stderr)
+        print(f"{parser.prog}: error: --expect-country / {EXPECT_COUNTRY_ENV} 必须是有效的 ISO 两位地区代码，"
+              "CN/HK 为禁区。", file=sys.stderr)
+        return REGION_CONFIG_ERROR
+    region_policy = REGION_POLICY_TEMPLATE.format(country=expected_country)
 
     def begin(index: int, name: str) -> None:
         if not args.json:
@@ -2219,35 +2251,40 @@ def main() -> int:
             print_table_row(index, name, report.status, report.summary, rule, report.reasons)
 
     if not args.json:
-        print_table_header()
+        print_table_header(region_policy)
 
     begin(1, "出口 IP 与属性")
     exit_info = detect_exit_ip(proxy_url=args.proxy, timeout=args.timeout, retries=args.retries)
-    exit_check = evaluate_exit_country(exit_info, warn_datacenter=args.warn_datacenter)
+    exit_check = evaluate_exit_country(
+        exit_info, warn_datacenter=args.warn_datacenter, expected_country=expected_country,
+    )
     emit(1, "出口 IP 与属性", exit_check, "地域/纯净度")
 
     begin(2, "Claude 专属链路")
     claude_route = check_claude_routing(
-        exit_info, proxy_url=args.proxy, timeout=args.timeout, retries=args.retries
+        exit_info, proxy_url=args.proxy, timeout=args.timeout, retries=args.retries,
+        expected_country=expected_country,
     )
     emit(2, "Claude 专属链路", claude_route, "分流一致性")
 
     begin(3, "STUN / ICE 防漏")
     webrtc = check_webrtc_leak(
-        exit_info, args.candidates, timeout=args.timeout, retries=args.retries
+        exit_info, args.candidates, timeout=args.timeout, retries=args.retries,
+        expected_country=expected_country,
     )
     emit(3, "STUN / ICE 防漏", webrtc, "地域/防漏")
 
     begin(4, "IPv6 路径检查")
     _, ipv6 = check_ipv6_exposure(
-        exit_info, args.proxy, min(args.timeout, 3.5), retries=args.retries
+        exit_info, args.proxy, min(args.timeout, 3.5), retries=args.retries,
+        expected_country=expected_country,
     )
     emit(4, "IPv6 路径检查", ipv6, "地域规则")
 
     begin(5, "DNS 解析器采样")
     dns = check_dns_reachability(
         exit_info, args.proxy, args.timeout,
-        sample_count=args.dns_samples, retries=args.retries,
+        sample_count=args.dns_samples, retries=args.retries, expected_country=expected_country,
     )
     emit(5, "DNS 解析器采样", dns, "地域/防漏")
 
@@ -2256,7 +2293,8 @@ def main() -> int:
     return_code = EXIT_CODES[overall]
     if args.json:
         payload: Dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION, "status": overall, "region_policy": REGION_POLICY,
+            "schema_version": SCHEMA_VERSION, "status": overall, "region_policy": region_policy,
+            "expected_country": expected_country,
             "all_passed": overall == PASS, "return_code": return_code,
             "exit_ip_check": asdict(exit_check),
             "exit_ip": asdict(exit_info),

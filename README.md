@@ -119,15 +119,23 @@ install.bat --no-path
 
 ### 判定规则
 
-**内置地域规则是个人策略，不是通用标准：**
+地区规则以你选定的目标为基准，默认目标是 `US`。检查范围包含目标地区及其他已识别的地区。
 
 | 情况 | 判定 |
 | --- | --- |
-| US | 正常 |
+| 目标地区（默认 US） | 正常 |
 | CN / HK | 报错 |
 | 其他地域、归属未知、WARP 开启、分流不一致 | 警告 |
 
-这段规则写死在 `net_check.py` 里。**如果你不在中国大陆，或用途不同，应当先改源码再安装。**
+单独检查可以用 `--expect-country JP` 指定目标。要让单独检查、CLI 和 Desktop 的启动前检查共用设置，在同一个命令行窗口配置 `CCGUARD_EXPECT_COUNTRY`。单独检查传入的 `--expect-country` 优先于环境变量。
+
+```bat
+set "CCGUARD_EXPECT_COUNTRY=JP"
+ccguard-check
+ccguard-start.bat strict
+```
+
+macOS 可用 `export CCGUARD_EXPECT_COUNTRY=JP`，再运行 `ccguard-check` 或 `ccguard-cli`。目标支持 `JP`、`SG` 等两位地区码。`CN` 和 `HK` 仍按报错规则处理。
 
 ### 返回码
 
@@ -136,6 +144,7 @@ install.bat --no-path
 | 全部正常 | `0` |
 | 至少一项报错 | `1` |
 | 有警告但无报错 | `2` |
+| 目标地区配置无效 | `64`（启动前检查会取消启动） |
 
 `ccguard-kill` 另有独立返回码：`0` 未检出残留，`1` 仍有残留或操作失败，`2` 权限或归属未确认。
 
@@ -150,14 +159,15 @@ install.bat --no-path
 | `codesign` 签名核验 | `Get-AuthenticodeSignature`，要求状态 Valid 且发布者为 Anthropic |
 | `/Applications/Claude.app` | 固定候选目录 + 卸载注册表探测 |
 | `launchctl` / `sfltool` | 用户启动项：`HKCU` Run 键与启动文件夹 |
-| `osascript` 正常退出 | `taskkill /T`，5 秒后 `/F` 强制清理 |
-| `libproc` / `ps` 归属核验 | WMI `Win32_Process` + `tasklist` 存活探测 |
+| `osascript` 正常退出 | 按已核验的 PID 分别请求退出，随后逐个强制清理残留 |
+| `libproc` / `ps` 归属核验 | CIM `Win32_Process` 核验可执行入口、当前用户 SID 和进程创建时间 |
 
 ### 行为差异
 
 - Windows 没有 App 后台活动（BTM）模型。`ccguard-kill` 改为核验启动项，未发现时输出 `[OK] 开机启动项: 未发现 Claude 启动项`。
 - 桌面版依赖 Authenticode 签名。未签名或发布者不是 Anthropic 时拒绝启动。
-- 进程清理只覆盖当前用户可读的 Claude 进程。权限不足返回 `2`，并提示以同一用户或管理员重试。
+- 进程清理只处理当前用户身份已核验的 Claude 进程及其关联进程。归属无法确认时跳过并报告。
+- CLI 通过已知原生安装路径、PATH 中的入口或全局 npm 安装入口识别。临时 `npx` 或其他安装路径可能无法识别。
 - 不执行提权，不写系统目录，全部文件位于用户目录。
 
 ---
@@ -166,6 +176,7 @@ install.bat --no-path
 
 ```bat
 ccguard-check
+ccguard-check --expect-country SG
 ccguard-check --json
 ccguard-check --timeout 7 --retries 2 --dns-samples 4
 ccguard-check --warn-datacenter
@@ -175,12 +186,13 @@ ccguard-check --help
 
 | 参数 | 作用 |
 | --- | --- |
+| `--expect-country` | 设置本次检查的目标地区，优先于 `CCGUARD_EXPECT_COUNTRY`，默认 `US` |
 | `--timeout` | 单次网络操作基础超时（默认 7.0 秒，Claude 链路与跨洋 DNS 自动放宽到 8.5~9.0 秒） |
 | `--retries` | 冷启动握手超时与瞬态抖动的指数退避重试次数（默认 2） |
 | `--dns-samples` | DNS 采样轮次（1~20） |
 | `--proxy` | 走指定 HTTP/HTTPS 代理 |
 | `--warn-datacenter` | 云机房/IDC ASN 告警 |
-| `--json` | 输出结构化报告，`schema_version=4` |
+| `--json` | 输出结构化报告，`schema_version=4`，`expected_country` 记录本次目标地区 |
 
 导出 JSON 时建议设置编码，否则 Windows 可能写成 GBK：
 
@@ -301,11 +313,11 @@ guard-off.bat         :: 关闭：全部还原到启用前的状态
 `guard-on.bat` 做四件事：
 
 1. 检查 TUN 是否就绪。没连上直接拒绝，**不改任何配置**，返回码 `3`
-2. 把每块物理网卡当前的 DNS 来源（`EnableDHCP` 与 `NameServer`）和 IPv6 开关状态写入 `%LOCALAPPDATA%\ccguard\guard-state.json`
+2. 按网卡 GUID 将首次启用前的 DNS 和 IPv6 状态写入 `%LOCALAPPDATA%\ccguard\guard-state.json`。重复启用只补录尚未备份的网卡
 3. 网卡 DNS 指向 TUN 的内核地址，禁用这些网卡的 IPv6 协议绑定
-4. 安装自愈守护任务，然后验证域名解析。解析失败就地回滚，返回码 `5`
+4. 验证域名解析，再检查自愈守护任务。启用失败时回滚本次改动，保留此前启用的防护
 
-`guard-off.bat` 按备份**逆序还原**：先恢复 DNS（断网根因在这里，优先处理），再恢复 IPv6 绑定，最后移除守护任务和启动器。没有备份也能跑，按「交回 DHCP + 启用 IPv6」处理。
+`guard-off.bat` 按备份恢复网卡的 DNS 和 IPv6 状态，再移除守护任务和启动器。恢复失败时保留备份供重试。没有备份时仍可按「交回 DHCP + 启用 IPv6」处理。
 
 返回码：
 
@@ -316,9 +328,10 @@ guard-off.bat         :: 关闭：全部还原到启用前的状态
 | 2 | 没找到可处理的物理网卡 |
 | 3 | TUN 未就绪，未做任何修改 |
 | 4 | 非管理员权限 |
-| 5 | 切换后解析失败，已自动回滚 |
+| 5 | 启用失败，本次改动已回滚 |
+| 6 | 防护操作未完成，查看具体错误后重试 |
 
-一个使用上的边界：`guard-on.bat` 只处理**当时的**物理网卡。之后插上网线、或连上新的无线网络，新网卡不在备份里，需要重跑一次才能覆盖。`guard-off.bat` 遇到不在备份里的网卡，按 DHCP 与启用 IPv6 处理。
+`guard-on.bat` 只处理当时检测到的物理网卡。更换网络后可重新启用，给新网卡补上备份和防护。关闭防护时如果备份里的网卡暂未接入，重新接入后可重试恢复。
 
 `ccguard_guard.ps1` 和 `flclash_dns_guard.ps1` 操作同一组网卡设置，**不要同时用**。前者管「手动长期开关」，后者管「随 FlClash 启停自动切换」。
 
@@ -557,8 +570,17 @@ bash uninstall.sh
 
 ## 开发与测试
 
+Windows
+
+```bat
+python -X utf8 -B -m unittest discover -s tests -p test_net_check.py -q
+python -X utf8 -B -m unittest discover -s tests -p "test_windows*.py" -q
+```
+
+macOS
+
 ```sh
-python -B -m unittest discover -s tests -q
+python -X utf8 -B -m unittest discover -s tests -q
 ```
 
 测试替换网络访问、进程列表、启动/退出调用和信号；安装与迁移测试只操作临时目录。测试不会实际执行四个入口命令，也不会启动或关闭 Claude。

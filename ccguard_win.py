@@ -5,7 +5,7 @@
 对应 ccguard.py 的四个子命令，替换 macOS 专有依赖：
 codesign -> Authenticode 签名校验；
 launchctl / sfltool -> 用户启动项检查；
-libproc / ps -> WMI(CIM) 进程枚举与 tasklist 存活探测；
+libproc / ps -> WMI(CIM) 进程枚举、归属及创建时间核验；
 osascript / SIGTERM -> taskkill 正常退出与强制清理。
 
 行为与 macOS 版保持一致：检查结果由用户确认，默认不启动；
@@ -16,12 +16,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Dict, List, Optional, Set, Tuple
 
 NET_CHECK = Path(__file__).resolve().with_name("net_check.py")
@@ -261,24 +262,22 @@ class WinProcess:
 
     @property
     def identity(self) -> Tuple[int, int]:
-        # 每次发信号前核对 PID 与创建时间，避免 PID 复用误杀。
+        """返回可区分 PID 复用的进程标识。"""
         return self.pid, self.created
 
 
 SNAPSHOT_SCRIPT = r"""
 $ErrorActionPreference='Stop'
 try {
-  $rows=@(Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -match '(?i)^claude\.exe$' -or
-    ($_.Name -match '(?i)^node\.exe$' -and $_.CommandLine -match '(?i)claude') -or
-    ($_.Name -match '(?i)^cmd\.exe$' -and $_.CommandLine -match '(?i)claude')
-  } | Select-Object @{n='pid';e={[int]$_.ProcessId}},
+  $rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate |
+    Select-Object @{n='pid';e={[int]$_.ProcessId}},
     @{n='ppid';e={[int]$_.ParentProcessId}},
     @{n='name';e={[string]$_.Name}},
     @{n='exe';e={[string]$_.ExecutablePath}},
     @{n='cmd';e={[string]$_.CommandLine}},
     @{n='created';e={ if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { [int64]0 } }})
-  $rows | ConvertTo-Json -Compress -Depth 3
+  @{ sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; rows=$rows } |
+    ConvertTo-Json -Compress -Depth 3
 } catch {
   Write-Output ('ERROR|' + $_.Exception.Message)
   exit 3
@@ -286,81 +285,96 @@ try {
 """
 
 
-def snapshot_processes() -> Dict[int, WinProcess]:
+def snapshot_processes() -> Tuple[str, Dict[int, WinProcess]]:
+    """获取当前用户 SID 及进程快照，保留拓扑以核验关联进程。"""
     try:
         result = powershell(SNAPSHOT_SCRIPT)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"无法枚举进程: {type(exc).__name__}") from exc
     if result.returncode != 0:
         raise RuntimeError("无法枚举进程，停止清理")
-    text = result.stdout.strip()
-    if not text:
-        return {}
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+        data = json.loads(result.stdout)
+        sid, rows = data["sid"], data["rows"]
+        if not isinstance(sid, str) or not sid or not isinstance(rows, list) or not rows:
+            raise ValueError("快照缺少当前用户或进程列表")
+        processes = {
+            row["pid"]: WinProcess(row["pid"], row["ppid"], row["name"], row["exe"],
+                                   row["cmd"], row["created"])
+            for row in rows
+        }
+    except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("无法解析进程列表，停止清理") from exc
-    rows = data if isinstance(data, list) else [data]
-    processes: Dict[int, WinProcess] = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        try:
-            pid = int(row.get("pid") or 0)
-        except (TypeError, ValueError):
-            continue
-        if pid <= 0:
-            continue
-        processes[pid] = WinProcess(
-            pid=pid,
-            ppid=int(row.get("ppid") or 0),
-            name=str(row.get("name") or ""),
-            executable=str(row.get("exe") or ""),
-            cmdline=str(row.get("cmd") or ""),
-            created=int(row.get("created") or 0),
-        )
-    return processes
+    return sid, processes
 
 
-def _is_under(path: str, root: Path) -> bool:
-    try:
-        base = os.path.normcase(os.path.abspath(str(root)))
-        target = os.path.normcase(os.path.abspath(path))
-    except (OSError, ValueError):
-        return False
-    return target == base or target.startswith(base + os.sep)
+def cli_paths() -> Tuple[Set[PureWindowsPath], Set[PureWindowsPath]]:
+    """读取已知原生 CLI 和已安装 npm CLI 的确切入口路径。"""
+    home = Path.home()
+    native_paths = [home / ".local" / "bin" / "claude.exe"]
+    npm_dirs = [Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming") / "npm"]
+    command = shutil.which("claude")
+    if command:
+        path = Path(command).absolute()
+        path_dirs = {Path(entry.strip('"')).absolute() for entry in os.get_exec_path() if entry}
+        if path.parent in path_dirs:
+            if path.suffix.lower() == ".exe":
+                native_paths.append(path)
+            elif path.suffix.lower() in (".cmd", ".bat"):
+                npm_dirs.append(path.parent)
+    versions = home / ".local" / "share" / "claude" / "versions"
+    native_paths.extend(path for path in versions.glob("*")
+                        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\.exe)?", path.name, re.IGNORECASE))
+    npm_paths = [folder / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+                 for folder in npm_dirs]
+
+    def installed_paths(candidates: List[Path]) -> Set[PureWindowsPath]:
+        return {PureWindowsPath(candidate.resolve()) for candidate in candidates if candidate.is_file()}
+
+    return installed_paths(native_paths), installed_paths(npm_paths)
 
 
-def classify(process: WinProcess, desktop_root: Optional[Path]) -> str:
-    if process.executable and desktop_root is not None and _is_under(process.executable, desktop_root):
+def classify(process: WinProcess, desktop: Optional[PureWindowsPath],
+             native_paths: Set[PureWindowsPath], npm_paths: Set[PureWindowsPath]) -> str:
+    """通过已核验入口路径识别根进程。"""
+    executable = PureWindowsPath(process.executable)
+    if not executable.is_absolute():
+        return ""
+    if desktop is not None and executable == desktop:
         return "desktop"
-    name = process.name.lower()
-    if name == "claude.exe":
+    if executable in native_paths:
         return "cli"
-    if name == "node.exe" and "claude" in process.cmdline.lower():
-        return "cli"
+    if executable.name.lower() == "node.exe":
+        # 官方 npm shim 把 cli.js 作为 node 的首个参数。其余参数属于 CLI 本身。
+        match = re.match(r'^\s*(?:"[^"]+"|[^\s"]+)\s+(?:"([^"]+)"|([^\s"]+))(?:\s|$)',
+                         process.cmdline)
+        if match and PureWindowsPath(match[1] or match[2]) in npm_paths:
+            return "cli"
     return ""
 
 
 def protected_pids(processes: Dict[int, WinProcess]) -> Set[int]:
+    """保护当前进程和仍与其有真实父子关系的祖先进程。"""
     protected = {0, 4}
     pid = os.getpid()
     while pid not in protected:
         protected.add(pid)
         process = processes.get(pid)
-        if process is None:
+        parent = processes.get(process.ppid) if process else None
+        if parent is None or not 0 < parent.created <= process.created:
             break
-        pid = process.ppid
+        pid = parent.pid
     return protected
 
 
 def compute_targets(processes: Dict[int, WinProcess], tracked: Dict[int, WinProcess],
-                    desktop_root: Optional[Path], protected: Set[int]) -> Dict[int, WinProcess]:
+                    roots: Dict[int, str], protected: Set[int]) -> Dict[int, WinProcess]:
+    """选择根进程、仍登记在册的同一进程及其当前后代。"""
     targets: Dict[int, WinProcess] = {}
     for pid, process in processes.items():
-        if pid in protected:
+        if pid in protected or process.created <= 0:
             continue
-        if classify(process, desktop_root):
+        if pid in roots:
             targets[pid] = process
         elif pid in tracked and process.identity == tracked[pid].identity:
             targets[pid] = process
@@ -368,62 +382,88 @@ def compute_targets(processes: Dict[int, WinProcess], tracked: Dict[int, WinProc
     while changed:
         changed = False
         for pid, process in processes.items():
-            if pid in targets or pid in protected:
+            if pid in targets or pid in protected or process.created <= 0:
                 continue
-            if process.ppid in targets:
+            parent = targets.get(process.ppid)
+            if parent is not None and parent.created <= process.created:
                 targets[pid] = process
                 changed = True
     return targets
 
 
-def pid_alive(pid: int) -> bool:
+OWNER_SCRIPT = r"""
+$ErrorActionPreference='Stop'
+$rows=@(Get-CimInstance Win32_Process -Filter '__FILTER__')
+$owners=@{}
+foreach ($row in $rows) {
+  $owner=Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+  if ($owner -and $owner.ReturnValue -eq 0 -and $row.CreationDate) {
+    $owners[[string]$row.ProcessId]=@{ sid=$owner.Sid; created=$row.CreationDate.ToFileTimeUtc() }
+  }
+}
+$owners | ConvertTo-Json -Compress -Depth 3
+"""
+
+
+def process_owners(processes: Dict[int, WinProcess]) -> Dict[int, str]:
+    """批量核对候选的创建时间和所有者，返回仍可核验的 SID。"""
+    if not processes:
+        return {}
+    filter_ = " OR ".join(f"ProcessId = {pid:d}" for pid in processes)
     try:
-        result = subprocess.run(
-            ["tasklist", "/NH", "/FO", "CSV", "/FI", f"PID eq {pid}"],
-            capture_output=True, encoding="utf-8", errors="replace",
-            timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return f'"{pid}"' in result.stdout
+        result = powershell(OWNER_SCRIPT.replace("__FILTER__", filter_), timeout=10)
+        if result.returncode != 0:
+            return {}
+        data = json.loads(result.stdout)
+        return {pid: data[str(pid)]["sid"] for pid, process in processes.items()
+                if str(pid) in data and data[str(pid)]["created"] == process.created
+                and data[str(pid)]["sid"]}
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return {}
 
 
-def taskkill(pid: int, force: bool) -> bool:
-    command = ["taskkill", "/PID", str(pid), "/T"]
-    if force:
-        command.append("/F")
+SIGNAL_SCRIPT = r"""
+$ErrorActionPreference='Stop'
+$target=Get-Process -Id __PID__ -ErrorAction SilentlyContinue
+if (-not $target) { 'GONE'; exit 0 }
+try {
+  # 保留句柄直至 taskkill 返回，阻止切换到复用相同 PID 的另一进程。
+  $null=$target.Handle
+  $row=Get-CimInstance Win32_Process -Filter 'ProcessId = __PID__'
+  if (-not $row -or -not $row.CreationDate -or $row.CreationDate.ToFileTimeUtc() -ne __CREATED__) {
+    'GONE'; exit 0
+  }
+  $owner=Invoke-CimMethod -InputObject $row -MethodName GetOwnerSid
+  $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid -or $sid -ne __SID__) {
+    'UNVERIFIED'; exit 1
+  }
+  $arguments=@('/PID', '__PID__')
+  if (__FORCE__) { $arguments += '/F' }
+  & (Join-Path ([Environment]::SystemDirectory) 'taskkill.exe') @arguments | Out-Null
+  if ($LASTEXITCODE -ne 0) { exit 1 }
+  'SIGNALED'
+} finally {
+  $target.Dispose()
+}
+"""
+
+
+def signal_if_current(process: WinProcess, sid: str, force: bool) -> None:
+    """核验进程仍为同一用户的同一实例，再请求终止单个目标。"""
+    if process.pid in (0, 4, os.getpid()) or process.created <= 0:
+        return
+    script = (SIGNAL_SCRIPT.replace("__PID__", str(process.pid))
+              .replace("__CREATED__", str(process.created))
+              .replace("__FORCE__", "$true" if force else "$false")
+              .replace("__SID__", ps_literal(sid)))
     try:
-        result = subprocess.run(command, capture_output=True, encoding="utf-8",
-                                errors="replace", timeout=15, check=False)
+        result = powershell(script, timeout=10)
+        if result.returncode == 0 and result.stdout.strip() in ("SIGNALED", "GONE"):
+            return
     except (OSError, subprocess.SubprocessError):
-        return False
-    if result.returncode == 0:
-        return True
-    print(f"无法终止 PID {pid}（返回码 {result.returncode}）；可能需要管理员权限。",
-          file=sys.stderr)
-    return False
-
-
-def wait_for_exit(tracked: Dict[int, WinProcess], seconds: float,
-                  force: bool = False) -> Dict[int, WinProcess]:
-    deadline = time.monotonic() + seconds
-    history = dict(tracked)
-    quiet_since = None
-    while True:
-        alive = {pid: process for pid, process in history.items() if pid_alive(pid)}
-        now = time.monotonic()
-        if alive:
-            quiet_since = None
-            if force:
-                for pid in alive:
-                    taskkill(pid, force=True)
-            if now >= deadline:
-                return alive
-        else:
-            if quiet_since is None:
-                quiet_since = now
-            if now - quiet_since >= QUIET_SECONDS:
-                return {}
-        time.sleep(POLL_SECONDS)
+        pass
+    print(f"未能确认或终止 PID {process.pid}，将复核其状态。", file=sys.stderr)
 
 
 STARTUP_SCRIPT = r"""
@@ -463,55 +503,122 @@ def read_startup_state() -> Tuple[str, List[str]]:
     return detail + "\n  - ".join(entries), []
 
 
-def terminate(targets: Dict[int, WinProcess]) -> int:
-    if targets:
-        print(f"请求正常退出 Claude（含关联进程共 {len(targets)} 个），"
-              f"最多等待 {GRACE_SECONDS:g} 秒…", flush=True)
-    else:
-        print(f"暂未发现 Claude 进程，继续观察 {QUIET_SECONDS:g} 秒…", flush=True)
-    for process in targets.values():
-        taskkill(process.pid, force=False)
-    remaining = wait_for_exit(targets, GRACE_SECONDS, force=False)
-    if remaining:
-        print(f"发现 {len(remaining)} 个残留进程，强制清理并观察重新出现的进程…", flush=True)
-        for pid in remaining:
-            taskkill(pid, force=True)
-        remaining = wait_for_exit({**targets, **remaining}, KILL_WAIT_SECONDS, force=True)
-    label, errors = read_startup_state()
+def verified_targets(processes: Dict[int, WinProcess], tracked: Dict[int, WinProcess],
+                     roots: Dict[int, str], protected: Set[int], sid: str,
+                     unverified: Set[int]) -> Tuple[Dict[int, WinProcess], Set[int]]:
+    """以当前用户的已确认进程构成清理目标，并记录缺少身份的候选。"""
+    candidates = compute_targets(processes, tracked, roots, protected)
+    owners = process_owners({pid: processes[pid] for pid in candidates.keys() | unverified})
+    possible = {pid: process for pid, process in candidates.items() if owners.get(pid) in (sid, None)}
+    owned = {pid: process for pid, process in possible.items() if owners.get(pid) == sid}
+    targets = compute_targets(owned, tracked, roots, protected)
+    unresolved = compute_targets(possible, tracked, roots, protected).keys() - targets.keys()
+    unresolved.update(pid for pid in unverified if owners.get(pid) in (sid, None))
+    return targets, unresolved
+
+
+def report_cleanup(remaining: Dict[int, WinProcess], unresolved: Set[int], observed_quiet: bool,
+                   startup_state: Tuple[str, List[str]]) -> int:
+    """输出启动项及进程观察结果，返回既有的清理状态码。"""
+    label, errors = startup_state
     print(label, flush=True)
     for error in errors:
         print(error, file=sys.stderr)
+    if unresolved:
+        print("进程归属未确认: " + ", ".join(map(str, sorted(unresolved))), file=sys.stderr)
     if remaining:
         print("仍有残留 PID: " + ", ".join(map(str, sorted(remaining))), file=sys.stderr)
         return 1
-    if errors:
-        print("进程已清理，但启动项或归属仍有未确认项。", file=sys.stderr)
+    if errors or unresolved or not observed_quiet:
+        print("启动项或进程清理状态仍有未确认项。", file=sys.stderr)
         return 2
     print(f"当前用户可识别的 Claude 进程连续 {QUIET_SECONDS:g} 秒未检出。", flush=True)
     return 0
 
 
 def kill_claude(dry_run: bool = False) -> int:
+    """仅终止已核验归属的当前用户 Claude 进程，并观察重启和残留。"""
     try:
-        processes = snapshot_processes()
-    except RuntimeError as exc:
+        return _kill_claude(dry_run)
+    except (OSError, RuntimeError) as exc:
         print(f"{exc}；请确认 WMI 服务可用，或以当前用户身份重试。", file=sys.stderr)
         return 2
+
+
+def _kill_claude(dry_run: bool) -> int:
     desktop = find_desktop()
-    desktop_root = desktop.parent if desktop is not None else None
-    protected = protected_pids(processes)
-    targets = compute_targets(processes, {}, desktop_root, protected)
+    desktop_path = PureWindowsPath(desktop.resolve()) if desktop is not None else None
+    unverified_desktop = None
+    if desktop is not None:
+        try:
+            verify_signature(desktop)
+        except RuntimeError:
+            unverified_desktop, desktop_path = desktop_path, None
+    native_paths, npm_paths = cli_paths()
+    tracked: Dict[int, WinProcess] = {}
+
+    def observe() -> Tuple[str, Dict[int, WinProcess], Dict[int, str], Set[int]]:
+        sid, processes = snapshot_processes()
+        protected = protected_pids(processes)
+        roots = {pid: kind for pid, process in processes.items()
+                 if (kind := classify(process, desktop_path, native_paths, npm_paths))}
+        for pid in tracked.keys() & processes.keys():
+            if tracked[pid].identity != processes[pid].identity:
+                del tracked[pid]
+        unverified = {pid for pid, process in processes.items() if pid not in protected and (
+            (pid in roots and process.created <= 0)
+            or (process.name.lower() == "claude.exe" and not process.executable)
+            or PureWindowsPath(process.executable) == unverified_desktop
+        )}
+        targets, unresolved = verified_targets(processes, tracked, roots, protected, sid, unverified)
+        tracked.update(targets)
+        return sid, targets, roots, unresolved
+
+    sid, targets, roots, unresolved = observe()
     if dry_run:
         for process in sorted(targets.values(), key=lambda item: item.pid):
-            kind = classify(process, desktop_root) or "child"
+            kind = roots.get(process.pid, "child")
             print(f"PID {process.pid} [{kind}]: {process.executable or process.name}")
         label, errors = read_startup_state()
         print(label, flush=True)
         for error in errors:
             print(error, file=sys.stderr)
+        if unresolved:
+            print("进程归属未确认: " + ", ".join(map(str, sorted(unresolved))), file=sys.stderr)
         print("仅预览，未发送退出请求或信号。")
-        return 2 if errors else 0
-    return terminate(targets)
+        return 2 if errors or unresolved else 0
+
+    print(f"请求正常退出已核验的 Claude 进程，并连续观察 {QUIET_SECONDS:g} 秒…", flush=True)
+    phase_deadline = time.monotonic() + GRACE_SECONDS
+    force = False
+    attempted: Set[Tuple[int, int]] = set()
+    quiet_since = None
+    observed_quiet = False
+    while True:
+        now = time.monotonic()
+        if targets or unresolved:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        elif now - quiet_since >= QUIET_SECONDS:
+            observed_quiet = True
+            break
+        if now >= phase_deadline:
+            if force:
+                break
+            force = True
+            phase_deadline = now + KILL_WAIT_SECONDS
+            attempted.clear()
+        for process in targets.values():
+            if process.identity not in attempted:
+                attempted.add(process.identity)
+                signal_if_current(process, sid, force)
+        time.sleep(POLL_SECONDS)
+        sid, targets, _, unresolved = observe()
+    startup_state = read_startup_state()
+    if observed_quiet:
+        _, targets, _, unresolved = observe()
+    return report_cleanup(targets, unresolved, observed_quiet, startup_state)
 
 
 # ============================================================================
