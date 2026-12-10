@@ -12,9 +12,12 @@ class WindowsGuardTests(unittest.TestCase):
     def test_state_snapshot_with_mocked_network(self):
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         script = Path(__file__).with_suffix(".ps1")
+        paste = ["ccguard-offline-paste", ""]
+        paste += ["", " \t", "1 Enable", "2 Disable", "13", "03", "1", "2", "copied output"] * 40
         result = subprocess.run(
             [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-File", str(script)],
+            input="\n".join(paste) + "\n",
             capture_output=True,
             encoding="utf-8",
             errors="replace",

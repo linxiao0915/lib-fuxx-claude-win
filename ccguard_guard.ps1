@@ -498,23 +498,57 @@ function Invoke-GuardChange {
     return $code
 }
 
+function Read-GuardMenuInput {
+    # 明确区分空行和 EOF，读取时不为每一行输入重新显示提示。
+    return [Console]::ReadLine()
+}
+
+function Confirm-GuardMenuChange {
+    param([ValidateSet('On', 'Off')][string]$Action)
+
+    if ([Console]::IsInputRedirected) { return $false }
+
+    $label = if ($Action -eq 'On') { '开启' } else { '关闭' }
+    Write-Host "按 F10 确认${label}防护，按 Esc 取消。" -ForegroundColor Yellow
+    do {
+        $key = [Console]::ReadKey($true).Key
+    } until ($key -in @([ConsoleKey]::F10, [ConsoleKey]::Escape))
+
+    if ($key -eq [ConsoleKey]::F10) { return $true }
+
+    Write-Host '已取消。输入 1、2、3 或 0 后按回车。'
+    return $false
+}
+
 function Show-GuardMenu {
+    Write-Host ''
+    Write-Host '=== CCGuard Windows 防泄漏开关 ===' -ForegroundColor Cyan
+    Write-Host '  1  开启防护'
+    Write-Host '  2  关闭防护'
+    Write-Host '  3  查看状态'
+    Write-Host '  0  退出'
+    $prompt = '输入 1、2、3 或 0 后按回车。'
+    Write-Host $prompt
+
     while ($true) {
-        Write-Host ''
-        Write-Host '=== CCGuard Windows 防泄漏开关 ===' -ForegroundColor Cyan
-        Write-Host '  1  开启防护'
-        Write-Host '  2  关闭防护'
-        Write-Host '  3  查看状态'
-        Write-Host '  0  退出'
-        $choice = Read-Host '请选择 [1/2/3/0]'
+        $choice = Read-GuardMenuInput
         if ($null -eq $choice) { return 0 }
         try {
             switch ($choice.Trim()) {
-                '1' { $null = Invoke-GuardChange -Action On -RequestElevation }
-                '2' { $null = Invoke-GuardChange -Action Off -RequestElevation -RequireSnapshot }
-                '3' { Show-Status }
+                '1' {
+                    if (Confirm-GuardMenuChange -Action On) {
+                        $null = Invoke-GuardChange -Action On -RequestElevation
+                        Write-Host $prompt
+                    }
+                }
+                '2' {
+                    if (Confirm-GuardMenuChange -Action Off) {
+                        $null = Invoke-GuardChange -Action Off -RequestElevation -RequireSnapshot
+                        Write-Host $prompt
+                    }
+                }
+                '3' { Show-Status; Write-Host $prompt }
                 '0' { return 0 }
-                default { Write-Host '请输入 1、2、3 或 0。' -ForegroundColor Yellow }
             }
         }
         catch {

@@ -72,10 +72,6 @@ function Resolve-DnsName {
 }
 function Test-IsAdmin { $script:isAdmin }
 function Show-Status { $script:statusCalls++ }
-function Read-Host {
-    param([string]$Prompt)
-    $script:menuChoices.Dequeue()
-}
 function Start-Process {
     [CmdletBinding()]
     param([string]$FilePath, [string]$Verb, [switch]$Wait, [switch]$PassThru, [string[]]$ArgumentList)
@@ -187,10 +183,44 @@ try {
     $script:elevatedCommands = [System.Collections.Generic.List[string]]::new()
     $script:elevatedExitCode = 0
     $script:elevationError = $null
+    $GuardScriptPath = Join-Path $testDir "guard % ! O'Brien $([char]0x2019)$([char]0x7F51).ps1"
+    $InterfaceAlias = "Office % Wi-Fi! O'Brien $([char]0x2019)$([char]0x7F51)"
     Assert-Equal (Invoke-GuardChange -Action On) 4 'Direct non-admin action retains its existing exit status'
-    foreach ($choice in 'invalid', '3', '2', '0') { $script:menuChoices.Enqueue($choice) }
+
+    # Exercise the actual console reader with redirected stdin, with a backup present so
+    # that both mutating choices would reach the Start-Process mock if misconfirmed.
+    Write-GuardSnapshot -Snapshot $first
+    Assert-Equal ([Console]::IsInputRedirected) $true 'This test requires redirected stdin'
+    Assert-Equal (Read-GuardMenuInput) 'ccguard-offline-paste' 'Actual console input reaches the test'
+    Assert-Equal (Read-GuardMenuInput) '' 'An empty line is distinct from EOF'
+    Assert-Equal (Confirm-GuardMenuChange -Action On) $false 'Redirected input cannot confirm enable'
+    Assert-Equal (Confirm-GuardMenuChange -Action Off) $false 'Redirected input cannot confirm disable'
+    $pasteOutput = @(Show-GuardMenu 6>&1)
+    Assert-Equal $pasteOutput[-1] 0 'Long pasted input exits at EOF'
+    Assert-Equal ($null -eq (Read-GuardMenuInput)) $true 'The menu consumed the complete paste before exiting'
+    Assert-Equal $script:elevatedCommands.Count 0 'Standalone 1 and 2 in a paste do not elevate'
+    Assert-Equal $script:statusCalls 0 'Invalid lines do not dispatch status'
+    $eofOutput = @(Show-GuardMenu 6>&1)
+    Assert-Equal $eofOutput[-1] 0 'The menu also exits when stdin is already closed'
+    Assert-Equal $pasteOutput.Count $eofOutput.Count 'Pasted lines do not produce extra output'
+    Assert-Equal @($pasteOutput | Where-Object { $_ -like '=== CCGuard Windows*' }).Count 1 'Menu is drawn once'
+    [System.IO.File]::Delete($StateFile)
+
+    # Replace the confirmation outcome for interactive dispatch tests. No real key input
+    # or elevation is needed to verify the different handling of cancellation and approval.
+    $script:menuApprovals = [System.Collections.Queue]::new()
+    $script:askedActions = [System.Collections.Generic.List[string]]::new()
+    function Read-GuardMenuInput { $script:menuChoices.Dequeue() }
+    function Confirm-GuardMenuChange {
+        param([string]$Action)
+        $script:askedActions.Add($Action)
+        $script:menuApprovals.Dequeue()
+    }
+    foreach ($choice in 'invalid', '', ' ', '03', ' 3 ', '2', '0') { $script:menuChoices.Enqueue($choice) }
+    $script:menuApprovals.Enqueue($true)
     Assert-Equal (Show-GuardMenu) 0 'Menu survives invalid input and exits on zero'
     Assert-Equal $script:statusCalls 1 'Show status uses the existing read-only function'
+    Assert-Equal ($script:askedActions -join ',') 'Off' 'Only the valid network change requires confirmation'
     Assert-Equal $script:elevatedCommands.Count 0 'Invalid choice, status, and shutdown without a backup require no elevation'
 
     $script:isAdmin = $true
@@ -198,11 +228,21 @@ try {
     Assert-Equal $ethernet.NameServer '10.0.0.53,10.0.0.54' 'Closing without a backup leaves DNS unchanged'
     $script:isAdmin = $false
     Write-GuardSnapshot -Snapshot $first
-    $GuardScriptPath = Join-Path $testDir "guard % ! O'Brien $([char]0x2019)$([char]0x7F51).ps1"
-    $InterfaceAlias = "Office % Wi-Fi! O'Brien $([char]0x2019)$([char]0x7F51)"
+    $script:askedActions.Clear()
     foreach ($choice in '1', '2', '0') { $script:menuChoices.Enqueue($choice) }
-    Assert-Equal (Show-GuardMenu) 0 'Enable and disable return to the menu'
-    Assert-Equal $script:elevatedCommands.Count 2 'Both network-changing choices elevate once'
+    $script:menuApprovals.Enqueue($false)
+    $script:menuApprovals.Enqueue($false)
+    Assert-Equal (Show-GuardMenu) 0 'Cancelled changes return to the menu'
+    Assert-Equal ($script:askedActions -join ',') 'On,Off' 'Both changes asked for approval'
+    Assert-Equal $script:elevatedCommands.Count 0 'Cancellation prevents both changes'
+
+    $script:askedActions.Clear()
+    foreach ($choice in '1', '2', '0') { $script:menuChoices.Enqueue($choice) }
+    $script:menuApprovals.Enqueue($true)
+    $script:menuApprovals.Enqueue($true)
+    Assert-Equal (Show-GuardMenu) 0 'Confirmed changes return to the menu'
+    Assert-Equal ($script:askedActions -join ',') 'On,Off' 'Approved changes confirm their corresponding action'
+    Assert-Equal $script:elevatedCommands.Count 2 'Both confirmed choices elevate once'
 
     for ($i = 0; $i -lt 2; $i++) {
         $child = [System.Management.Automation.Language.Parser]::ParseInput(
