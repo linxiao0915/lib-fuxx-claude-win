@@ -73,7 +73,7 @@ def run_webrtc(udp_items=(), tcp_items=None, extra=(), exit_info=EXIT, countries
 def run_ipv6(route, local=None, default=None):
     with patch.object(net, "has_local_ipv6_route", return_value=route), \
          patch.object(net, "detect_exit_ip", return_value=local or net.ExitInfo(error="timeout")), \
-         patch.object(net, "probe_tunnel_v6_endpoint", return_value=default or net.ExitInfo(error="HTTP 429")):
+         patch.object(net, "probe_tunnel_v6_endpoint", return_value=(default or net.ExitInfo(error="HTTP 429"), False)):
         return net.check_ipv6_exposure(EXIT)[1]
 
 
@@ -249,11 +249,37 @@ class ClaudeRoutingTests(OfflineCase):
                 self.assertEqual(report.status, net.FAIL)
                 self.assertIn(loc, report.summary)
 
-    def test_warp_on_claude_endpoint_warns(self):
-        report = self.run_claude(web_body="ip=8.8.8.8\nloc=US\ncolo=LAX\nwarp=on\n")
-        self.assertEqual(report.status, net.WARN)
+    def test_warp_active_on_either_claude_endpoint_warns(self):
+        for endpoint, label in (("web_body", "claude.ai"), ("api_body", "api.anthropic.com")):
+            for warp in ("on", "plus"):
+                with self.subTest(endpoint=endpoint, warp=warp):
+                    body = f"ip=8.8.8.8\nloc=US\ncolo=LAX\nwarp={warp}\n"
+                    report = self.run_claude(**{endpoint: body})
+                    self.assertEqual(report.status, net.WARN)
+                    self.assertTrue(report.warp_active)
+                    self.assertIn("开启了 WARP", report.summary)
+                    self.assertTrue(any(label in reason and "启用" in reason for reason in report.reasons))
+
+    def test_missing_or_invalid_warp_on_either_claude_endpoint_warns(self):
+        for endpoint, label in (("web_body", "claude.ai"), ("api_body", "api.anthropic.com")):
+            for warp_field in ("", "warp=\n", "warp=invalid\n"):
+                with self.subTest(endpoint=endpoint, warp_field=warp_field):
+                    body = f"ip=8.8.8.8\nloc=US\ncolo=LAX\n{warp_field}"
+                    report = self.run_claude(**{endpoint: body})
+                    self.assertEqual(report.status, net.WARN)
+                    self.assertFalse(report.warp_active)
+                    self.assertIn("WARP 状态未确认", report.summary)
+                    self.assertTrue(any(label in reason and "未确认" in reason for reason in report.reasons))
+
+    def test_blocked_region_takes_precedence_over_warp_warnings(self):
+        report = self.run_claude(
+            web_body="ip=8.8.8.8\nloc=HK\nwarp=plus\n",
+            api_body="ip=8.8.8.8\nloc=US\n",
+        )
+        self.assertEqual(report.status, net.FAIL)
+        self.assertIn("命中禁区 (HK)", report.summary)
         self.assertTrue(report.warp_active)
-        self.assertIn("WARP", report.summary)
+        self.assertTrue(any("api.anthropic.com WARP 状态未确认" in reason for reason in report.reasons))
 
     def test_split_tunnel_mismatch_between_main_exit_and_claude_warns(self):
         report = self.run_claude(web_body="ip=9.9.9.9\nloc=US\ncolo=SJC\nwarp=off\n")
@@ -544,16 +570,83 @@ class IPv6Tests(OfflineCase):
         self.assertTrue(report.local_route_available)
         self.assertTrue(report.local_probe_error)
 
-    def test_no_route_and_no_ipv6_exit_pass_under_router_disabled_policy(self):
-        for error in ("TLS EOF occurred in violation of protocol", "timeout", "HTTP 429"):
-            with self.subTest(error=error):
-                report = run_ipv6(False, default=net.ExitInfo(error=error))
-                self.assertEqual(report.status, net.PASS)
+    def test_confirmed_no_route_on_both_ipv6_paths_passes(self):
+        no_route = OSError(errno.ENETUNREACH, "no route")
+        sock = Mock()
+        sock.connect.side_effect = no_route
+        endpoint = (V6_EXIT.ip, 443, 0, 0)
+        with patch.object(net.socket, "socket", return_value=sock), \
+             patch.object(net.socket, "getaddrinfo", return_value=[(socket.AF_INET6, 0, 0, "", endpoint)]), \
+             patch.object(net.urllib.request, "getproxies", return_value={}), \
+             patch.object(net, "fetch_url_with_family", side_effect=urllib.error.URLError(no_route)):
+            _, report = net.check_ipv6_exposure(EXIT)
+        self.assertEqual(report.status, net.PASS)
+        self.assertIn("本机及默认路径均无 IPv6 路由", report.summary)
+        self.assertEqual(report.reasons, [])
+        self.assertIs(report.local_route_available, False)
+        self.assertFalse(report.ipv6_reachable)
+        self.assertIn("no route", report.default_probe_error)
+        sock.connect.assert_any_call((V6_EXIT.ip, 443))
+
+    def test_no_local_route_with_default_probe_error_warns(self):
+        ipv4_body = json.dumps({"ip": EXIT.ip, "country": "US"})
+        for response, detail in (
+            (TimeoutError("timeout"), "timeout"),
+            (ssl.SSLError("TLS EOF"), "TLS EOF"),
+            (socket.gaierror(socket.EAI_NONAME, "DNS failure"), "DNS failure"),
+            (OSError(errno.ECONNREFUSED, "connection refused"), "connection refused"),
+            ((429, "", 1.0, False), "HTTP 429"),
+            ((200, ipv4_body, 1.0, False), "端点返回 IPv4"),
+        ):
+            with self.subTest(response=response), patch.object(net, "has_local_ipv6_route", return_value=False), \
+                 patch.object(net, "fetch_url_with_family", side_effect=[response]):
+                _, report = net.check_ipv6_exposure(EXIT)
+                self.assertEqual(report.status, net.WARN)
                 self.assertIn("本机无路由", report.summary)
-                self.assertIn("未测得 IPv6 出口", report.summary)
-                self.assertEqual(report.reasons, [])
-                self.assertFalse(report.ipv6_reachable)
-                self.assertEqual(report.default_probe_error, error)
+                self.assertIn("默认/代理未确认", report.summary)
+                self.assertFalse(report.default_path_v6_reachable)
+                self.assertIn(detail, report.default_probe_error)
+                self.assertIn(detail, report.reasons[0])
+
+    def test_no_route_error_with_proxy_or_indirect_dns_is_uncertain(self):
+        no_route = OSError(errno.ENETUNREACH, "no route")
+        v6_address = (socket.AF_INET6, 0, 0, "", (V6_EXIT.ip, 443, 0, 0))
+        fake_v4 = (socket.AF_INET, 0, 0, "", ("198.18.0.2", 443))
+        fake_v6 = (socket.AF_INET6, 0, 0, "", ("fc00::1", 443, 0, 0))
+        proxy = "http://127.0.0.1:7890"
+        for proxy_url, system_proxies, addresses in (
+            (proxy, {}, [v6_address]),
+            (None, {"https": proxy}, [v6_address]),
+            (None, OSError(errno.EACCES, "proxy configuration unavailable"), [v6_address]),
+            (None, {}, [v6_address, fake_v4]),
+            (None, {}, [fake_v6]),
+        ):
+            with self.subTest(proxy_url=proxy_url, system_proxies=system_proxies, addresses=addresses), \
+                 patch.object(net, "has_local_ipv6_route", return_value=False), \
+                 patch.object(net, "fetch_url_with_family", side_effect=no_route), \
+                 patch.object(net.urllib.request, "getproxies", side_effect=[system_proxies]), \
+                 patch.object(net.socket, "getaddrinfo", return_value=addresses), \
+                 patch.object(net, "_has_ipv6_route_to", return_value=False) as confirm:
+                _, report = net.check_ipv6_exposure(EXIT, proxy_url=proxy_url)
+                self.assertEqual(report.status, net.WARN)
+                self.assertIn("默认/代理未确认", report.summary)
+                self.assertIn("no route", report.default_probe_error)
+                confirm.assert_not_called()
+
+    def test_default_socket_no_route_with_reachable_ipv6_destination_warns(self):
+        no_route = OSError(errno.ENETUNREACH, "no route")
+        sock = Mock()
+        sock.getsockname.return_value = (V6_EXIT.ip, 12345, 0, 0)
+        endpoint = (V6_EXIT.ip, 443, 0, 0)
+        with patch.object(net, "has_local_ipv6_route", return_value=False), \
+             patch.object(net.socket, "socket", return_value=sock), \
+             patch.object(net.socket, "getaddrinfo", return_value=[(socket.AF_INET6, 0, 0, "", endpoint)]), \
+             patch.object(net.urllib.request, "getproxies", return_value={}), \
+             patch.object(net, "fetch_url_with_family", side_effect=no_route):
+            _, report = net.check_ipv6_exposure(EXIT)
+        self.assertEqual(report.status, net.WARN)
+        self.assertIn("默认/代理未确认", report.summary)
+        sock.connect.assert_called_once_with((V6_EXIT.ip, 443))
 
     def test_proxy_only_v6_is_not_a_native_leak(self):
         report = run_ipv6(False, default=V6_EXIT)
@@ -1051,7 +1144,7 @@ class CliTests(OfflineCase):
              patch.object(net, "query_single_stun", return_value=stun_result), \
              patch.object(net, "query_tcp_stun", return_value=net.StunProbeResult(server="fixture", transport="tcp")), \
              patch.object(net, "has_local_ipv6_route", return_value=True), \
-             patch.object(net, "probe_tunnel_v6_endpoint", return_value=exit_v6), \
+             patch.object(net, "probe_tunnel_v6_endpoint", return_value=(exit_v6, False)), \
              patch.object(net, "lookup_ip_attribution", return_value=net.IPAttribution(
                  ip=exit_v4.ip, country=observed_country,
              )), \
@@ -1157,7 +1250,7 @@ class CliTests(OfflineCase):
              patch.object(net, "check_claude_routing", return_value=net.ClaudeRouteReport(status=net.PASS)), \
              patch.object(net, "check_webrtc_leak", return_value=net.WebRTCReport(status=net.PASS)), \
              patch.object(net, "has_local_ipv6_route", return_value=False), \
-             patch.object(net, "probe_tunnel_v6_endpoint", return_value=hk), \
+             patch.object(net, "probe_tunnel_v6_endpoint", return_value=(hk, False)), \
              patch.object(net, "check_dns_reachability", return_value=net.DNSReport(status=net.PASS)):
             code = net.main()
         payload = json.loads(output.getvalue())

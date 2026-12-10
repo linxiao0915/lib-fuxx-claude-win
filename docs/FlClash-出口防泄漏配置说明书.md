@@ -216,10 +216,10 @@ WLAN 持有电信公网 IPv6 `2001:db8:0:1:...`，且有 `::/0` 默认路由，�
 
 `net_check.py` 中的相关函数：
 
-- `has_local_ipv6_route()`（第 428 行）：UDP connect 到 `2606:4700:4700::1111:443`，取源地址，非 unspecified / loopback / link-local 即返回 `True`
-- `check_ipv6_exposure()`（第 1531 行）：第 1567–1570 行规定，仅当 `route_available is False` 且两条路径都失败时才判 PASS
+- `has_local_ipv6_route()` 用 IPv6 UDP connect 检查系统对采样目标的源地址选择。
+- `check_ipv6_exposure()` 同时检查本机与默认或代理路径。可见出口适用地区规则。仅在确认两条路径都没有 IPv6 路由时，才按无 IPv6 出口通过。
 
-因此要消除警告，只能让本机彻底没有可用 IPv6 源地址。
+默认或代理路径超时、DNS 查询失败或端点响应异常时，检查会保留警告，即使本机已确认无 IPv6 路由。
 
 ### 具体改动
 
@@ -242,7 +242,7 @@ Disable-NetAdapterBinding -Name 'WLAN' -ComponentID ms_tcpip6
 
 ### 验证方法
 
-- 第 4 项变为 `本机无路由，未测得 IPv6 出口`
+- 检查第 4 项的本机与默认路径证据。默认路径未确认时，继续查看探测失败原因。
 - 源地址探测应返回 `OSError 10051`（网络不可达）：
   ```powershell
   python -c "import socket; s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.connect(('2606:4700:4700::1111',443))"
@@ -273,7 +273,7 @@ ccguard-check
 | 1 | 出口 IP 与属性 | ✅ 正常 | 按实际出口 |
 | 2 | Claude 专属链路 | ✅ 正常 | claude.ai 与 api 一致 |
 | 3 | STUN / ICE 防漏 | ✅ 正常 | UDP 5/5 & TCP 3/3 (US) |
-| 4 | IPv6 路径检查 | ✅ 正常 | 本机无路由，未测得 IPv6 出口 |
+| 4 | IPv6 路径检查 | ✅ 正常 | 本机及默认路径均无 IPv6 路由 |
 | 5 | DNS 解析器采样 | ✅ 正常 | US/Anycast，无 CN/HK |
 
 实测两次连续运行结果一致。

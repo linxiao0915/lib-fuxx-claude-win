@@ -56,6 +56,8 @@ install.bat
 
 默认安装到 `%LOCALAPPDATA%\ccguard`，生成 `bin\ccguard-*.cmd` 四个入口，并把 `bin` 加入当前用户 PATH。原有 PATH 条目和值类型（`REG_SZ` / `REG_EXPAND_SZ`）保持不变。
 
+安装会先核对所有目标文件，遇到同名冲突时保留原文件。写入失败时会回滚本次已写入的程序、命令和安装记录。
+
 安装后**新开一个命令提示符窗口**，PATH 才会生效。
 
 ### 四个命令
@@ -116,6 +118,8 @@ install.bat --no-path
 | STUN / ICE 防漏 | UDP STUN（含国内分流防漏样本与单次重传）、RFC 5389 TCP STUN |
 | IPv6 路径检查 | 本机 IPv6 路由，以及默认/代理路径的 IPv6 出口 |
 | DNS 解析器采样 | 通过 IPLeak 随机域名采样真实递归解析器，双源核验归属与 ECS 一致性 |
+
+Claude 的两个端点都需要明确返回 `warp=off` 才确认 WARP 已关闭。IPv6 默认或代理路径超时、返回异常时会告警，即使本机 IPv6 路由不可用。
 
 ### 判定规则
 
@@ -551,10 +555,10 @@ uninstall.bat
 或在源码已删除时：
 
 ```bat
-python "%LOCALAPPDATA%\ccguard\lib\ccguard\install_win.py" --uninstall
+python -B "%LOCALAPPDATA%\ccguard\lib\ccguard\install_win.py" --uninstall
 ```
 
-卸载只移除未被修改的文件和本工具登记的 PATH 条目，本地修改会保留并列出。
+卸载只移除未被修改的文件和本工具实际追加的 PATH 条目。手动添加的条目、归属无法确认的旧条目和本地修改会保留。使用 `--no-path` 重装时，已有的 PATH 归属记录会保留。
 
 **macOS**
 

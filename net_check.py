@@ -191,7 +191,7 @@ class ClaudeRouteReport:
     api_probe: ExitInfo = field(default_factory=ExitInfo)
     consistent_with_exit: Optional[bool] = None
     web_api_consistent: Optional[bool] = None
-    warp_active: bool = False
+    warp_active: bool = False  # 至少一端明确报告 WARP 已开启
 
 
 @dataclass
@@ -254,7 +254,7 @@ class IPv6Report:
     status: str = WARN
     summary: str = ""
     scope: str = "本机 AF_INET6 与默认/代理路径均按地域检查；本机路径仍可能经过 TUN"
-    policy: str = "可见出口适用地域规则；按路由器关闭 IPv6 的设置，本机无路由且未测得 IPv6 出口时正常"
+    policy: str = "可见出口适用地域规则；本机与默认路径均确认无 IPv6 路由时正常"
     reasons: List[str] = field(default_factory=list)
     local_route_available: Optional[bool] = None
     ipv6_reachable: bool = False
@@ -428,11 +428,19 @@ def build_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-def has_local_ipv6_route() -> Optional[bool]:
-    """UDP connect 不发包。False 仅表示采样目标无路由；其他错误为 None。"""
-    no_route_errors = {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EAFNOSUPPORT}
+def _is_no_route_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason
+    return (
+        isinstance(exc, OSError)
+        and not isinstance(exc, (socket.gaierror, ssl.SSLError))
+        and exc.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EAFNOSUPPORT)
+    )
+
+
+def _has_ipv6_route_to(destinations: Tuple[str, ...]) -> Optional[bool]:
     uncertain = False
-    for destination in ("2606:4700:4700::1111", "2001:4860:4860::8888"):
+    for destination in destinations:
         sock = None
         try:
             sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
@@ -443,7 +451,7 @@ def has_local_ipv6_route() -> Optional[bool]:
                 return True
             uncertain = True
         except OSError as exc:
-            if exc.errno not in no_route_errors:
+            if not _is_no_route_error(exc):
                 uncertain = True
         except Exception:
             uncertain = True
@@ -451,6 +459,11 @@ def has_local_ipv6_route() -> Optional[bool]:
             if sock is not None:
                 sock.close()
     return None if uncertain else False
+
+
+def has_local_ipv6_route() -> Optional[bool]:
+    """UDP connect 不发包。False 仅表示采样目标无路由，其他错误为 None。"""
+    return _has_ipv6_route_to(("2606:4700:4700::1111", "2001:4860:4860::8888"))
 
 
 def _is_transient_reset(exc: BaseException) -> bool:
@@ -984,6 +997,7 @@ def check_claude_routing(
     errors: List[str] = []
     warnings: List[str] = []
     warp_active = False
+    warp_unknown = False
 
     for label, info in (("claude.ai", web), ("api.anthropic.com", api)):
         res = evaluate_exit_country(info, expected_country=expected_country)
@@ -993,10 +1007,17 @@ def check_claude_routing(
             if res.reasons:
                 detail += "；" + "; ".join(res.reasons)
             (errors if res.status == FAIL else warnings).append(detail)
-        if info.success and info.warp.strip().lower() in ("on", "plus"):
+        if not info.success:
+            continue
+        warp = info.warp.strip().lower()
+        if warp in ("on", "plus"):
             warp_active = True
             statuses.append(WARN)
             warnings.append(f"{label} 启用了 Cloudflare WARP ({info.warp})，易触发人机验证盾")
+        elif warp != "off":
+            warp_unknown = True
+            statuses.append(WARN)
+            warnings.append(f"{label} WARP 状态未确认（{info.warp or '字段缺失或为空'}）")
 
     web_api_consistent: Optional[bool] = None
     if web.success and api.success:
@@ -1045,6 +1066,8 @@ def check_claude_routing(
             summary = f"Claude 链路开启了 WARP ({web.country or '?'})"
         elif web_api_consistent is False or consistent_with_exit is False:
             summary = "Claude 专属分流与主出口不一致"
+        elif warp_unknown:
+            summary = "Claude 链路 WARP 状态未确认"
         else:
             summary = f"claude.ai ({web.country or '?'}) | api ({api.country or '?'})"
 
@@ -1510,15 +1533,34 @@ def check_webrtc_leak(
 # 模块 4: 本机 IPv6 路径与代理远端 IPv6 分开记录
 # ============================================================================
 
+def _direct_ipv6_route_absent(host: str, proxy_url: Optional[str]) -> bool:
+    if proxy_url:
+        return False
+    try:
+        system_proxies = urllib.request.getproxies()
+        if any(system_proxies.get(scheme) for scheme in ("https", "http", "all")):
+            return False
+        addresses = socket.getaddrinfo(host, 443, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    # 默认路径可能经 Fake-IP/TUN 转发，只能用真实公网 IPv6 目标确认直连路由。
+    if not addresses or any(info[0] != socket.AF_INET6 or classify_address(info[4][0]) != ("PUBLIC", 6)
+                            for info in addresses):
+        return False
+    destinations = tuple(info[4][0] for info in addresses)
+    return _has_ipv6_route_to(destinations) is False
+
+
 def probe_tunnel_v6_endpoint(
     proxy_url: Optional[str] = None,
     timeout: float = 3.5,
     retries: int = 0,
-) -> ExitInfo:
-    """默认路径可能是 HTTP 代理或 TUN；无本机路由时默认不重试超时以保持快速跳过。"""
+) -> Tuple[ExitInfo, bool]:
+    """返回默认/代理路径的出口证据，以及能否确认直连目标无 IPv6 路由。"""
+    host = "v6.ipinfo.io"
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
-            "https://v6.ipinfo.io/json",
+            f"https://{host}/json",
             headers={"Accept": "application/json"},
             timeout=timeout,
             proxy_url=proxy_url,
@@ -1526,13 +1568,14 @@ def probe_tunnel_v6_endpoint(
             retries=retries,
         )
         if not 200 <= status < 300:
-            return ExitInfo(error=f"HTTP {status}")
+            return ExitInfo(error=f"HTTP {status}"), False
         info = parse_ipinfo_payload(body, latency, used_proxy)
         if info.ip_version == 6:
-            return info
-        return ExitInfo(error=f"端点返回 IPv{info.ip_version}，未确认 IPv6 出口")
+            return info, False
+        return ExitInfo(error=f"端点返回 IPv{info.ip_version}，未确认 IPv6 出口"), False
     except Exception as exc:
-        return ExitInfo(error=f"{type(exc).__name__}: {exc}")
+        no_route = _is_no_route_error(exc) and _direct_ipv6_route_absent(host, proxy_url)
+        return ExitInfo(error=f"{type(exc).__name__}: {exc}"), no_route
 
 
 def check_ipv6_exposure(
@@ -1551,7 +1594,7 @@ def check_ipv6_exposure(
         local_v6 = detect_exit_ip(
             prefer_v6=True, bypass_system_proxy=True, timeout=timeout, retries=v6_retries,
         )
-    default_v6 = probe_tunnel_v6_endpoint(proxy_url=proxy_url, timeout=timeout, retries=v6_retries)
+    default_v6, default_no_route = probe_tunnel_v6_endpoint(proxy_url=proxy_url, timeout=timeout, retries=v6_retries)
     chosen = local_v6 if local_v6.success else default_v6
     statuses, errors, warnings, descriptions = [], [], [], []
     for label, info in (("本机", local_v6), ("默认/代理", default_v6)):
@@ -1572,10 +1615,9 @@ def check_ipv6_exposure(
     status = aggregate_status(statuses)
     summary = " | ".join(descriptions)
     reasons = errors + warnings
-    # 用户在路由器关闭了 IPv6：无本机路由且没有观测到 IPv6 出口属于预期。
-    if route_available is False and not local_v6.success and not default_v6.success:
+    if route_available is False and default_no_route:
         status = PASS
-        summary = "本机无路由，未测得 IPv6 出口"
+        summary = "本机及默认路径均无 IPv6 路由"
         reasons = []
 
     country_match = None
@@ -2208,7 +2250,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="出口 IP 纯净度 / Claude 专属链路 / STUN 防漏 / IPv6 / DNS 解析器统一检查",
         epilog=("默认规则：" + REGION_POLICY + "。返回码: 0=全部正常, 1=存在报错, 2=存在警告（无报错）, 64=地区配置错误。"
-                "按路由器关闭 IPv6 的设置，本机无路由且未测得 IPv6 出口时正常。"
+                "本机与默认路径均确认无 IPv6 路由时正常。"
                 "DNS 使用 IPLeak 并发采样本机解析/TUN 路径；DoH 仅作辅助诊断。"
                 f"JSON schema_version={SCHEMA_VERSION}，状态为 PASS/FAIL/WARN。"),
     )
